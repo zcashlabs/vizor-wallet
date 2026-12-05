@@ -388,7 +388,7 @@ impl WalletNetwork {
                     // Never push an already-active upgrade back into the future.
                     if load_rpc_height(self, nu)
                         .map(u32::from)
-                        .is_some_and(|prev| prev <= tip)
+                        .is_some_and(|prev| prev <= tip.max(meta.override_observed_tip))
                     {
                         return;
                     }
@@ -517,6 +517,33 @@ mod regtest_tests {
             network.activation_height(NetworkUpgrade::Nu7),
             Some(BlockHeight::from_u32(1_200))
         );
+    }
+
+    #[test]
+    fn lagging_announcement_cannot_reschedule_an_active_upgrade() {
+        let network = WalletNetwork::Regtest;
+        configure_regtest_nu6_3_activation_height(400).unwrap();
+        let allow = [NetworkUpgrade::Nu7];
+        network.observe_lightd_info_with_allowlist(
+            "http://a",
+            &info("regtest", 1_100, "37a5165b", "NU7", 1_200),
+            &allow,
+        );
+        network.observe_lightd_info_with_allowlist(
+            "http://a",
+            &info("regtest", 1_205, "77190ad9", "", 0),
+            &allow,
+        );
+        network.observe_lightd_info_with_allowlist(
+            "http://a",
+            &info("regtest", 1_100, "37a5165b", "NU7", 1_300),
+            &allow,
+        );
+        assert_eq!(
+            network.activation_height(NetworkUpgrade::Nu7),
+            Some(1_200.into())
+        );
+        assert_eq!(BranchId::for_height(&network, 1_251.into()), BranchId::Nu7);
     }
 
     #[test]
