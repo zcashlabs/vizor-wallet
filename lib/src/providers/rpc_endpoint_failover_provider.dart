@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../main.dart' show log;
 import '../core/config/rpc_endpoint_config.dart';
 import '../rust/api/wallet.dart' as rust_wallet;
+import '../rust/frb_generated.dart' show RustLib;
 import 'rpc_endpoint_provider.dart';
 import 'gift_card_birthday_verifier.dart';
 import 'automatic_rpc_endpoint_selection.dart';
@@ -241,6 +242,19 @@ final rpcEndpointFailoverSettingsProvider =
       (_) => const RpcEndpointFailoverSettings(),
     );
 
+/// Native consensus observations must belong to the selected endpoint. Host
+/// widget tests and Widgetbook can operate without loading the native runtime.
+final rpcUpgradeEndpointSetterProvider =
+    Provider<void Function(RpcEndpointConfig?)>(
+      (_) => (endpoint) {
+        if (!RustLib.instance.initialized) return;
+        rust_wallet.setRpcUpgradeEndpoint(
+          network: endpoint?.networkName ?? '',
+          lightwalletdUrl: endpoint?.normalizedLightwalletdUrl ?? '',
+        );
+      },
+    );
+
 final rpcEndpointFailoverClockProvider = Provider<DateTime Function()>(
   (_) => DateTime.now,
 );
@@ -374,6 +388,13 @@ class RpcEndpointFailoverNotifier extends Notifier<RpcEndpointFailoverState> {
       if (locked) cancelAutomaticSelection();
     });
     final primary = ref.watch(rpcEndpointProvider);
+    final setUpgradeEndpoint = ref.read(rpcUpgradeEndpointSetterProvider);
+    setUpgradeEndpoint(primary);
+    ref.onDispose(() => setUpgradeEndpoint(null));
+    final stopUpgradeListener = listenSelf((previous, next) {
+      if (previous?.current != next.current) setUpgradeEndpoint(next.current);
+    });
+    ref.onDispose(stopUpgradeListener);
     return RpcEndpointFailoverState(
       primary: primary,
       current: primary,

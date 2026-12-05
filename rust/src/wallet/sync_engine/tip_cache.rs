@@ -19,12 +19,19 @@ const TRANSACTION_TIP_MAX_AGE: Duration = Duration::from_secs(15);
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TipRequestScope {
     route_revision: u64,
+    upgrade_revisions: [u64; 3],
 }
 
 impl TipRequestScope {
     pub(crate) fn capture() -> Self {
         Self {
             route_revision: network_privacy::route_revision(),
+            upgrade_revisions: [
+                WalletNetwork::Main,
+                WalletNetwork::Test,
+                WalletNetwork::Regtest,
+            ]
+            .map(|network| network.rpc_upgrade_revision()),
         }
     }
 
@@ -187,11 +194,21 @@ async fn refresh_rpc_upgrades_if_needed(
     if !network.needs_rpc_upgrade_check(lightwalletd_url) {
         return Ok(());
     }
+    let slot = match network {
+        WalletNetwork::Main => 0,
+        WalletNetwork::Test => 1,
+        WalletNetwork::Regtest => 2,
+    };
+    let observation = network
+        .rpc_upgrade_observation(lightwalletd_url)
+        .with_endpoint_revision(scope.upgrade_revisions[slot]);
     scope.ensure_current(|| false)?;
     match get_lightd_info(client).await {
         Ok(info) => {
             scope.ensure_current(|| false)?;
-            network.observe_lightd_info(lightwalletd_url, &info);
+            network
+                .observe_lightd_info(observation, &info)
+                .map_err(SyncError::db)?;
         }
         Err(err) => {
             log::debug!("tx-tip: get_lightd_info upgrade check skipped: {err}");
@@ -232,6 +249,7 @@ pub(crate) async fn latest_block_for_transaction_with_client(
     scope: TipRequestScope,
 ) -> Result<BlockId, SyncError> {
     refresh_rpc_upgrades_if_needed(client, lightwalletd_url, network, scope).await?;
+
     if let Some(tip) = recent_transaction_tip(lightwalletd_url, network, scope)? {
         scope.ensure_current(|| false)?;
         return Ok(tip);

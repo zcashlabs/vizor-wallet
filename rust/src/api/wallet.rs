@@ -364,6 +364,34 @@ pub fn cancel_lightwalletd_selection(selection_id: String) {
     crate::wallet::endpoint_selection::cancel_selection(&selection_id);
 }
 
+/// Synchronously revoke metadata requests belonging to the previous endpoint.
+#[flutter_rust_bridge::frb(sync)]
+pub fn set_rpc_upgrade_endpoint(network: String, lightwalletd_url: String) -> Result<(), String> {
+    let selected = if network.is_empty() {
+        None
+    } else {
+        Some(keys::parse_network(&network)?)
+    };
+    for candidate in [
+        WalletNetwork::Main,
+        WalletNetwork::Test,
+        WalletNetwork::Regtest,
+    ] {
+        candidate.set_rpc_upgrade_endpoint(if Some(candidate) == selected {
+            &lightwalletd_url
+        } else {
+            ""
+        });
+    }
+    Ok(())
+}
+
+/// Restore durable consensus history before wallet bootstrap.
+#[flutter_rust_bridge::frb(sync)]
+pub fn configure_rpc_upgrade_storage(directory: String) -> Result<(), String> {
+    crate::wallet::network::configure_rpc_upgrade_storage(std::path::Path::new(&directory))
+}
+
 /// Get the connected chain upgrade state used to decide whether Ironwood is active.
 pub fn get_chain_upgrade_status(
     lightwalletd_url: String,
@@ -371,6 +399,7 @@ pub fn get_chain_upgrade_status(
 ) -> Result<ChainUpgradeStatus, String> {
     catch(|| {
         let network = keys::parse_network(&network)?;
+        let observation = network.rpc_upgrade_observation(&lightwalletd_url);
         let rt = tokio::runtime::Runtime::new().map_err(|e| format!("tokio: {e}"))?;
         rt.block_on(async {
             use zcash_client_backend::proto::service::Empty;
@@ -396,7 +425,7 @@ pub fn get_chain_upgrade_status(
             .map_err(|_| "get_lightd_info: timed out waiting for response".to_string())?
             .map_err(|e| format!("get_lightd_info: {e}"))?
             .into_inner();
-            network.observe_lightd_info(&lightwalletd_url, &info);
+            network.observe_lightd_info(observation, &info)?;
 
             let expected_network = network_name(network).to_string();
             Ok(ChainUpgradeStatus {

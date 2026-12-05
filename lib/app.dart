@@ -177,6 +177,7 @@ import 'src/rust/api/sync.dart' as rust_sync;
 import 'src/rust/api/voting.dart' as rust_voting;
 import 'src/rust/frb_generated.dart';
 import 'src/rust/api/simple.dart' as rust_simple;
+import 'src/rust/api/wallet.dart' as rust_wallet;
 import 'src/services/incoming_uri_service.dart';
 import 'src/services/shared_payment_service.dart';
 import 'src/providers/payment_request_flow_provider.dart';
@@ -225,6 +226,9 @@ Future<void> initializeZcashWalletRuntime() async {
   await SecureStorageDiagnostics.instance.initialize();
   log('runtime: initializing RustLib');
   await RustLib.init();
+  rust_wallet.configureRpcUpgradeStorage(
+    directory: (await getWalletSupportDirectory()).path,
+  );
   _startVotingObservabilityLogging();
   log('runtime: applying network privacy policy');
   await initializeNetworkPrivacyRuntime();

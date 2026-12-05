@@ -10,6 +10,34 @@ import 'package:zcash_wallet/src/providers/rpc_endpoint_failover_provider.dart';
 import 'package:zcash_wallet/src/providers/rpc_endpoint_provider.dart';
 
 void main() {
+  test(
+    'publishes endpoint changes and revokes native work on disposal',
+    () async {
+      final observations = <RpcEndpointConfig?>[];
+      final primary = _manualMainnet();
+      final harness = _mutableContainer(
+        primary: primary,
+        getChainName: (_) async => 'main',
+        getLatestBlockHeight: (_, _) async => BigInt.from(12),
+        setUpgradeEndpoint: observations.add,
+      );
+      final container = harness.container;
+      final subscription = container.listen(
+        rpcEndpointFailoverProvider,
+        (_, _) {},
+      );
+      expect(observations.last, primary);
+      final changed = _customRegtestPrimary();
+      harness.endpointNotifier.setForTest(changed);
+      await container.pump();
+      expect(observations.last, changed);
+      expect(observations, contains(null));
+      subscription.close();
+      container.dispose();
+      expect(observations.last, isNull);
+    },
+  );
+
   test('classifies transient endpoint failures only', () {
     expect(
       shouldFallbackFromLightwalletdError(
@@ -795,11 +823,14 @@ _MutableEndpointHarness _mutableContainer({
   required RpcEndpointChainNameGetter getChainName,
   required RpcEndpointLatestBlockHeightGetter getLatestBlockHeight,
   DateTime Function()? clock,
+  void Function(RpcEndpointConfig?)? setUpgradeEndpoint,
   RpcEndpointFailoverSettings settings = const RpcEndpointFailoverSettings(),
 }) {
   late final _MutableRpcEndpointNotifier endpointNotifier;
   final container = ProviderContainer(
     overrides: [
+      if (setUpgradeEndpoint != null)
+        rpcUpgradeEndpointSetterProvider.overrideWithValue(setUpgradeEndpoint),
       appBootstrapProvider.overrideWithValue(_bootstrap(primary)),
       rpcEndpointProvider.overrideWith(() {
         endpointNotifier = _MutableRpcEndpointNotifier(primary);

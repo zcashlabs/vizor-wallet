@@ -1,3 +1,5 @@
+mod rpc_history;
+
 #[cfg(test)]
 use std::cell::{Cell, RefCell};
 #[cfg(not(test))]
@@ -5,7 +7,10 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
     Mutex, OnceLock,
 };
-use std::time::{Duration, Instant};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 use zcash_client_backend::proto::service::LightdInfo;
 use zcash_protocol::consensus::{
     BlockHeight, BranchId, Network, NetworkType, NetworkUpgrade, Parameters,
@@ -66,6 +71,9 @@ struct RpcUpgradeMeta {
     override_endpoint: Option<String>,
     override_observed_tip: u32,
     last_checked: Option<(String, Instant)>,
+    storage_path: Option<PathBuf>,
+    selected_endpoint: Option<String>,
+    endpoint_revision: u64,
 }
 
 #[cfg(not(test))]
@@ -91,8 +99,51 @@ thread_local! {
             [const { Cell::new(UNSET_RPC_HEIGHT) }; UPGRADE_COUNT],
         ]
     };
+    static TEST_RPC_UPGRADES: Cell<bool> = const { Cell::new(false) };
     static RPC_UPGRADE_META: RefCell<[RpcUpgradeMeta; NETWORK_COUNT]> =
         RefCell::new(std::array::from_fn(|_| RpcUpgradeMeta::default()));
+}
+
+#[cfg(test)]
+pub(crate) struct TestRpcUpgrades;
+
+#[cfg(test)]
+impl TestRpcUpgrades {
+    pub(crate) fn enable() -> Self {
+        TEST_RPC_UPGRADES.set(true);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestRpcUpgrades {
+    fn drop(&mut self) {
+        TEST_RPC_UPGRADES.set(false);
+    }
+}
+
+fn rpc_upgrade_allowlist() -> &'static [NetworkUpgrade] {
+    #[cfg(test)]
+    if TEST_RPC_UPGRADES.get() {
+        return &[NetworkUpgrade::Nu7];
+    }
+    ALLOWLISTED_RPC_UPGRADES
+}
+
+/// Ownership captured before opening a channel. Endpoint changes revoke even
+/// A -> B -> A requests; a matching URL alone is insufficient.
+#[derive(Clone)]
+pub(crate) struct RpcUpgradeObservation {
+    endpoint: String,
+    endpoint_revision: u64,
+    route_revision: u64,
+}
+
+impl RpcUpgradeObservation {
+    pub(crate) fn with_endpoint_revision(mut self, revision: u64) -> Self {
+        self.endpoint_revision = revision;
+        self
+    }
 }
 
 fn network_slot(network: WalletNetwork) -> usize {
@@ -138,6 +189,7 @@ fn store_rpc_height(network: WalletNetwork, nu: NetworkUpgrade, height: u32) {
     RPC_ACTIVATION_HEIGHTS.with(|slots| slots[n][u].set(height));
 }
 
+#[cfg(test)]
 fn clear_rpc_heights(network: WalletNetwork) {
     let n = network_slot(network);
     #[cfg(not(test))]
@@ -167,6 +219,59 @@ fn with_rpc_meta<T>(network: WalletNetwork, f: impl FnOnce(&mut RpcUpgradeMeta) 
     {
         RPC_UPGRADE_META.with(|cell| f(&mut cell.borrow_mut()[n]))
     }
+}
+
+fn publish_rpc_history(
+    network: WalletNetwork,
+    meta: &mut RpcUpgradeMeta,
+    heights: [u32; UPGRADE_COUNT],
+    endpoint: Option<String>,
+    observed_tip: u32,
+) -> Result<(), String> {
+    if let Some(path) = &meta.storage_path {
+        rpc_history::save(
+            path,
+            network,
+            &rpc_history::History {
+                heights: heights.to_vec(),
+                endpoint: endpoint.clone(),
+                observed_tip,
+            },
+        )?;
+    } else {
+        // Unit tests use isolated thread-local state. App observations require
+        // storage to have been loaded before they can become consensus history.
+        #[cfg(not(test))]
+        return Err("RPC upgrade history is not initialized".to_string());
+    }
+    for (nu, height) in UPGRADES_IN_ORDER.into_iter().zip(heights) {
+        store_rpc_height(network, nu, height);
+    }
+    meta.override_endpoint = endpoint;
+    meta.override_observed_tip = observed_tip;
+    Ok(())
+}
+
+fn rpc_heights(network: WalletNetwork) -> [u32; UPGRADE_COUNT] {
+    UPGRADES_IN_ORDER.map(|nu| {
+        load_rpc_height(network, nu)
+            .map(u32::from)
+            .unwrap_or(UNSET_RPC_HEIGHT)
+    })
+}
+
+/// Load public consensus history before wallet bootstrap or network requests.
+/// An empty production allowlist needs neither storage nor extra I/O.
+pub(crate) fn configure_rpc_upgrade_storage(directory: &Path) -> Result<(), String> {
+    for network in [
+        WalletNetwork::Main,
+        WalletNetwork::Test,
+        WalletNetwork::Regtest,
+    ] {
+        network
+            .configure_rpc_upgrade_storage_with_allowlist(directory, ALLOWLISTED_RPC_UPGRADES)?;
+    }
+    Ok(())
 }
 
 fn upgrade_name_matches(raw: &str, nu: NetworkUpgrade) -> bool {
@@ -271,6 +376,85 @@ impl WalletNetwork {
         }
     }
 
+    fn configure_rpc_upgrade_storage_with_allowlist(
+        self,
+        directory: &Path,
+        allowlist: &[NetworkUpgrade],
+    ) -> Result<(), String> {
+        if !allowlist
+            .iter()
+            .any(|&nu| self.static_activation_height(nu).is_none())
+        {
+            return Ok(());
+        }
+        let path = directory.join("rpc-upgrade-history.sqlite");
+        with_rpc_meta(self, |meta| {
+            if meta.storage_path.as_ref() == Some(&path) {
+                return Ok(());
+            }
+            let history = rpc_history::load(&path, self)?;
+            // Filter against this build's allowlist and immutable schedule.
+            let mut heights = [UNSET_RPC_HEIGHT; UPGRADE_COUNT];
+            if let Some(history) = history {
+                let mut floor = 0;
+                for nu in UPGRADES_IN_ORDER {
+                    let height = history
+                        .heights
+                        .get(upgrade_slot(nu))
+                        .copied()
+                        .unwrap_or(UNSET_RPC_HEIGHT);
+                    if allowlist.contains(&nu)
+                        && self.static_activation_height(nu).is_none()
+                        && height != UNSET_RPC_HEIGHT
+                        && height > floor
+                    {
+                        heights[upgrade_slot(nu)] = height;
+                    }
+                    if let Some(height) = self
+                        .static_activation_height(nu)
+                        .map(u32::from)
+                        .filter(|&height| height != UNSET_RPC_HEIGHT)
+                        .or_else(|| {
+                            (heights[upgrade_slot(nu)] != UNSET_RPC_HEIGHT)
+                                .then_some(heights[upgrade_slot(nu)])
+                        })
+                    {
+                        floor = floor.max(height);
+                    }
+                }
+                meta.override_endpoint = history.endpoint;
+                meta.override_observed_tip = history.observed_tip;
+            }
+            for (nu, height) in UPGRADES_IN_ORDER.into_iter().zip(heights) {
+                store_rpc_height(self, nu, height);
+            }
+            meta.storage_path = Some(path);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn set_rpc_upgrade_endpoint(self, endpoint: &str) {
+        with_rpc_meta(self, |meta| {
+            let endpoint = (!endpoint.is_empty()).then(|| endpoint.to_owned());
+            if meta.selected_endpoint != endpoint {
+                meta.selected_endpoint = endpoint;
+                meta.endpoint_revision += 1;
+            }
+        });
+    }
+
+    pub(crate) fn rpc_upgrade_revision(self) -> u64 {
+        with_rpc_meta(self, |meta| meta.endpoint_revision)
+    }
+
+    pub(crate) fn rpc_upgrade_observation(self, endpoint: &str) -> RpcUpgradeObservation {
+        with_rpc_meta(self, |meta| RpcUpgradeObservation {
+            endpoint: endpoint.to_owned(),
+            endpoint_revision: meta.endpoint_revision,
+            route_revision: crate::network_privacy::route_revision(),
+        })
+    }
+
     /// Highest real activation height (< `u32::MAX`) among upgrades strictly
     /// preceding `target`. Any RPC-learned height for `target` must exceed this.
     fn prior_upgrade_floor(self, target: NetworkUpgrade) -> u32 {
@@ -287,7 +471,7 @@ impl WalletNetwork {
     /// Whether sync should call `GetLightdInfo` on the active endpoint to check
     /// for an allowlisted unscheduled upgrade.
     pub(crate) fn needs_rpc_upgrade_check(self, endpoint_url: &str) -> bool {
-        self.needs_rpc_upgrade_check_with_allowlist(endpoint_url, ALLOWLISTED_RPC_UPGRADES)
+        self.needs_rpc_upgrade_check_with_allowlist(endpoint_url, rpc_upgrade_allowlist())
     }
 
     fn needs_rpc_upgrade_check_with_allowlist(
@@ -316,117 +500,162 @@ impl WalletNetwork {
     /// and applies any allowlisted, forward-only unscheduled upgrade height.
     ///
     /// Never call this from untrusted candidate-selection or settings probes.
-    pub(crate) fn observe_lightd_info(self, endpoint_url: &str, info: &LightdInfo) {
-        self.observe_lightd_info_with_allowlist(endpoint_url, info, ALLOWLISTED_RPC_UPGRADES);
+    pub(crate) fn observe_lightd_info(
+        self,
+        observation: RpcUpgradeObservation,
+        info: &LightdInfo,
+    ) -> Result<(), String> {
+        self.observe_lightd_info_owned(
+            &observation.endpoint,
+            info,
+            rpc_upgrade_allowlist(),
+            Some(&observation),
+        )
     }
 
+    #[cfg(test)]
     fn observe_lightd_info_with_allowlist(
         self,
         endpoint_url: &str,
         info: &LightdInfo,
         allowlist: &[NetworkUpgrade],
-    ) {
+    ) -> Result<(), String> {
+        self.observe_lightd_info_owned(endpoint_url, info, allowlist, None)
+    }
+
+    fn observe_lightd_info_owned(
+        self,
+        endpoint_url: &str,
+        info: &LightdInfo,
+        allowlist: &[NetworkUpgrade],
+        observation: Option<&RpcUpgradeObservation>,
+    ) -> Result<(), String> {
         if info.chain_name != self.chain_name() {
-            return;
+            return Ok(());
         }
         let Ok(tip) = u32::try_from(info.block_height) else {
-            return;
+            return Ok(());
         };
         if tip == 0 || tip == UNSET_RPC_HEIGHT {
-            return;
+            return Ok(());
         }
         let Ok(active_branch) = parse_branch_id_hex(&info.consensus_branch_id) else {
             // Unknown or malformed branch ID: never adopt and never roll back.
-            return;
+            return Ok(());
         };
 
         with_rpc_meta(self, |meta| {
-            meta.last_checked = Some((endpoint_url.to_owned(), Instant::now()));
-
-            // 1. Active allowlisted upgrade reported via consensusBranchId.
-            if let Some(nu) = active_branch.and_then(|branch| branch.network_upgrade()) {
-                if allowlist.contains(&nu) && self.static_activation_height(nu).is_none() {
-                    let floor = self.prior_upgrade_floor(nu);
-                    if tip <= floor {
-                        return;
-                    }
-                    // Preserve an earlier pre-announced activation height if it
-                    // has already passed; otherwise anchor activation at `tip`.
-                    let height = load_rpc_height(self, nu)
-                        .map(u32::from)
-                        .filter(|&prev| prev > floor && prev <= tip)
-                        .unwrap_or(tip);
-                    if load_rpc_height(self, nu).map(u32::from) != Some(height) {
-                        log::info!(
+            if let Some(observation) = observation {
+                if meta.selected_endpoint.as_deref() != Some(endpoint_url)
+                    || meta.endpoint_revision != observation.endpoint_revision
+                    || crate::network_privacy::route_revision() != observation.route_revision
+                {
+                    return Ok(());
+                }
+            }
+            let result = (|| {
+                // 1. Active allowlisted upgrade reported via consensusBranchId.
+                if let Some(nu) = active_branch.and_then(|branch| branch.network_upgrade()) {
+                    if allowlist.contains(&nu) && self.static_activation_height(nu).is_none() {
+                        let floor = self.prior_upgrade_floor(nu);
+                        if tip <= floor {
+                            return Ok(());
+                        }
+                        // Preserve an earlier pre-announced activation height if it
+                        // has already passed; otherwise anchor activation at `tip`.
+                        let height = load_rpc_height(self, nu)
+                            .map(u32::from)
+                            .filter(|&prev| {
+                                prev > floor && prev <= tip.max(meta.override_observed_tip)
+                            })
+                            .unwrap_or(tip);
+                        if load_rpc_height(self, nu).map(u32::from) != Some(height) {
+                            log::info!(
                             "network({}): activated allowlisted upgrade {} at height {} from {}",
                             self.chain_name(),
                             nu,
                             height,
                             endpoint_url,
                         );
+                        }
+                        let mut heights = rpc_heights(self);
+                        heights[upgrade_slot(nu)] = height;
+                        publish_rpc_history(
+                            self,
+                            meta,
+                            heights,
+                            Some(endpoint_url.to_owned()),
+                            meta.override_observed_tip.max(tip),
+                        )?;
+                        return Ok(());
                     }
-                    store_rpc_height(self, nu, height);
-                    meta.override_endpoint = Some(endpoint_url.to_owned());
-                    meta.override_observed_tip = meta.override_observed_tip.max(tip);
-                    return;
                 }
-            }
 
-            // 2. Upcoming allowlisted upgrade reported via upgradeName + upgradeHeight.
-            if info.upgrade_height > 0 {
-                if let Some(&nu) = allowlist.iter().find(|&&nu| {
-                    upgrade_name_matches(&info.upgrade_name, nu)
-                        && self.static_activation_height(nu).is_none()
-                }) {
-                    let Ok(height) = u32::try_from(info.upgrade_height) else {
-                        return;
-                    };
-                    let floor = self.prior_upgrade_floor(nu);
-                    if height == UNSET_RPC_HEIGHT || height <= tip || height <= floor {
-                        return;
-                    }
-                    // Never push an already-active upgrade back into the future.
-                    if load_rpc_height(self, nu)
-                        .map(u32::from)
-                        .is_some_and(|prev| prev <= tip.max(meta.override_observed_tip))
-                    {
-                        return;
-                    }
-                    if load_rpc_height(self, nu).map(u32::from) != Some(height) {
-                        log::info!(
+                // 2. Upcoming allowlisted upgrade reported via upgradeName + upgradeHeight.
+                if info.upgrade_height > 0 {
+                    if let Some(&nu) = allowlist.iter().find(|&&nu| {
+                        upgrade_name_matches(&info.upgrade_name, nu)
+                            && self.static_activation_height(nu).is_none()
+                    }) {
+                        let Ok(height) = u32::try_from(info.upgrade_height) else {
+                            return Ok(());
+                        };
+                        let floor = self.prior_upgrade_floor(nu);
+                        if height == UNSET_RPC_HEIGHT || height <= tip || height <= floor {
+                            return Ok(());
+                        }
+                        // Never push an already-active upgrade back into the future.
+                        if load_rpc_height(self, nu)
+                            .map(u32::from)
+                            .is_some_and(|prev| prev <= tip.max(meta.override_observed_tip))
+                        {
+                            return Ok(());
+                        }
+                        if load_rpc_height(self, nu).map(u32::from) != Some(height) {
+                            log::info!(
                             "network({}): scheduled allowlisted upgrade {} at height {} from {}",
                             self.chain_name(),
                             nu,
                             height,
                             endpoint_url,
                         );
+                        }
+                        let mut heights = rpc_heights(self);
+                        heights[upgrade_slot(nu)] = height;
+                        publish_rpc_history(
+                            self,
+                            meta,
+                            heights,
+                            Some(endpoint_url.to_owned()),
+                            meta.override_observed_tip.max(tip),
+                        )?;
+                        return Ok(());
                     }
-                    store_rpc_height(self, nu, height);
-                    meta.override_endpoint = Some(endpoint_url.to_owned());
-                    meta.override_observed_tip = meta.override_observed_tip.max(tip);
-                    return;
                 }
-            }
 
-            // 3. Recover if the user switched away from an endpoint that set an
-            // override to a non-lagging endpoint reporting a valid static branch.
-            if active_branch.is_some()
-                && meta
-                    .override_endpoint
-                    .as_deref()
-                    .is_some_and(|prev| prev != endpoint_url)
-                && tip >= meta.override_observed_tip
-            {
-                clear_rpc_heights(self);
-                meta.override_endpoint = None;
-                meta.override_observed_tip = 0;
-                log::warn!(
-                    "network({}): cleared RPC upgrade override after switching to {}",
-                    self.chain_name(),
-                    endpoint_url,
-                );
+                // 3. Recover if the user switched away from an endpoint that set an
+                // override to a non-lagging endpoint reporting a valid static branch.
+                if active_branch.is_some()
+                    && meta
+                        .override_endpoint
+                        .as_deref()
+                        .is_some_and(|prev| prev != endpoint_url)
+                    && tip >= meta.override_observed_tip
+                {
+                    publish_rpc_history(self, meta, [UNSET_RPC_HEIGHT; UPGRADE_COUNT], None, 0)?;
+                    log::warn!(
+                        "network({}): cleared RPC upgrade override after switching to {}",
+                        self.chain_name(),
+                        endpoint_url,
+                    );
+                }
+                Ok(())
+            })();
+            if result.is_ok() {
+                meta.last_checked = Some((endpoint_url.to_owned(), Instant::now()));
             }
-        });
+            result
+        })
     }
 }
 
@@ -487,11 +716,13 @@ mod regtest_tests {
         configure_regtest_nu6_3_activation_height(400).unwrap();
         let allow = [NetworkUpgrade::Nu7];
 
-        network.observe_lightd_info_with_allowlist(
-            "http://a",
-            &info("regtest", 1_100, "37a5165b", "NU7", 1_200),
-            &allow,
-        );
+        network
+            .observe_lightd_info_with_allowlist(
+                "http://a",
+                &info("regtest", 1_100, "37a5165b", "NU7", 1_200),
+                &allow,
+            )
+            .unwrap();
         assert_eq!(
             BranchId::for_height(&network, BlockHeight::from_u32(1_199)),
             BranchId::Nu6_3
@@ -508,11 +739,13 @@ mod regtest_tests {
         );
 
         // Once active on-chain, preserve the pre-announced 1_200 activation height.
-        network.observe_lightd_info_with_allowlist(
-            "http://a",
-            &info("regtest", 1_205, "77190ad9", "", 0),
-            &allow,
-        );
+        network
+            .observe_lightd_info_with_allowlist(
+                "http://a",
+                &info("regtest", 1_205, "77190ad9", "", 0),
+                &allow,
+            )
+            .unwrap();
         assert_eq!(
             network.activation_height(NetworkUpgrade::Nu7),
             Some(BlockHeight::from_u32(1_200))
@@ -524,26 +757,186 @@ mod regtest_tests {
         let network = WalletNetwork::Regtest;
         configure_regtest_nu6_3_activation_height(400).unwrap();
         let allow = [NetworkUpgrade::Nu7];
-        network.observe_lightd_info_with_allowlist(
-            "http://a",
-            &info("regtest", 1_100, "37a5165b", "NU7", 1_200),
-            &allow,
-        );
-        network.observe_lightd_info_with_allowlist(
-            "http://a",
-            &info("regtest", 1_205, "77190ad9", "", 0),
-            &allow,
-        );
-        network.observe_lightd_info_with_allowlist(
-            "http://a",
-            &info("regtest", 1_100, "37a5165b", "NU7", 1_300),
-            &allow,
-        );
+        network
+            .observe_lightd_info_with_allowlist(
+                "http://a",
+                &info("regtest", 1_100, "37a5165b", "NU7", 1_200),
+                &allow,
+            )
+            .unwrap();
+        network
+            .observe_lightd_info_with_allowlist(
+                "http://a",
+                &info("regtest", 1_205, "77190ad9", "", 0),
+                &allow,
+            )
+            .unwrap();
+        network
+            .observe_lightd_info_with_allowlist(
+                "http://a",
+                &info("regtest", 1_100, "37a5165b", "NU7", 1_300),
+                &allow,
+            )
+            .unwrap();
         assert_eq!(
             network.activation_height(NetworkUpgrade::Nu7),
             Some(1_200.into())
         );
         assert_eq!(BranchId::for_height(&network, 1_251.into()), BranchId::Nu7);
+    }
+
+    fn restart_rpc_state(network: WalletNetwork) {
+        clear_rpc_heights(network);
+        with_rpc_meta(network, |meta| *meta = RpcUpgradeMeta::default());
+    }
+
+    #[test]
+    fn learned_activation_and_high_water_survive_restart() {
+        let network = WalletNetwork::Regtest;
+        let dir = tempfile::tempdir().unwrap();
+        let allow = [NetworkUpgrade::Nu7];
+        configure_regtest_nu6_3_activation_height(400).unwrap();
+        network
+            .configure_rpc_upgrade_storage_with_allowlist(dir.path(), &allow)
+            .unwrap();
+        network
+            .observe_lightd_info_with_allowlist(
+                "http://a",
+                &info("regtest", 1_100, "37a5165b", "NU7", 1_200),
+                &allow,
+            )
+            .unwrap();
+        network
+            .observe_lightd_info_with_allowlist(
+                "http://a",
+                &info("regtest", 1_205, "77190ad9", "", 0),
+                &allow,
+            )
+            .unwrap();
+        restart_rpc_state(network);
+        network
+            .configure_rpc_upgrade_storage_with_allowlist(dir.path(), &allow)
+            .unwrap();
+        network
+            .observe_lightd_info_with_allowlist(
+                "http://a",
+                &info("regtest", 1_100, "37a5165b", "NU7", 1_300),
+                &allow,
+            )
+            .unwrap();
+        network
+            .observe_lightd_info_with_allowlist(
+                "http://a",
+                &info("regtest", 1_300, "77190ad9", "", 0),
+                &allow,
+            )
+            .unwrap();
+        assert_eq!(
+            network.activation_height(NetworkUpgrade::Nu7),
+            Some(1_200.into())
+        );
+        assert!(!network_upgrade::crosses(&network, 1_251, 1_301));
+        // Clearing a rogue override is durable too.
+        network
+            .observe_lightd_info_with_allowlist(
+                "http://honest",
+                &info("regtest", 1_301, "37a5165b", "", 0),
+                &allow,
+            )
+            .unwrap();
+        restart_rpc_state(network);
+        network
+            .configure_rpc_upgrade_storage_with_allowlist(dir.path(), &allow)
+            .unwrap();
+        assert_eq!(network.activation_height(NetworkUpgrade::Nu7), None);
+    }
+
+    #[test]
+    fn failed_history_write_does_not_publish_or_throttle() {
+        let network = WalletNetwork::Regtest;
+        let dir = tempfile::tempdir().unwrap();
+        configure_regtest_nu6_3_activation_height(400).unwrap();
+        let allow = [NetworkUpgrade::Nu7];
+        network
+            .configure_rpc_upgrade_storage_with_allowlist(dir.path(), &allow)
+            .unwrap();
+        let path = dir.path().join("rpc-upgrade-history.sqlite");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(network
+            .observe_lightd_info_with_allowlist(
+                "http://a",
+                &info("regtest", 1_100, "37a5165b", "NU7", 1_200),
+                &allow
+            )
+            .is_err());
+        assert_eq!(network.activation_height(NetworkUpgrade::Nu7), None);
+        assert!(network.needs_rpc_upgrade_check_with_allowlist("http://a", &allow));
+    }
+
+    #[test]
+    fn obsolete_endpoint_reply_cannot_reinstall_cleared_history() {
+        let _route = crate::network_privacy::test_route_policy::lock_route_policy();
+        let network = WalletNetwork::Regtest;
+        configure_regtest_nu6_3_activation_height(400).unwrap();
+        let allow = [NetworkUpgrade::Nu7];
+        network.set_rpc_upgrade_endpoint("http://a");
+        let old = network.rpc_upgrade_observation("http://a");
+        network
+            .observe_lightd_info_owned(
+                "http://a",
+                &info("regtest", 1_205, "77190ad9", "", 0),
+                &allow,
+                Some(&old),
+            )
+            .unwrap();
+        assert_eq!(
+            network.activation_height(NetworkUpgrade::Nu7),
+            Some(1_205.into())
+        );
+        network.set_rpc_upgrade_endpoint("http://b");
+        let current = network.rpc_upgrade_observation("http://b");
+        network
+            .observe_lightd_info_owned(
+                "http://b",
+                &info("regtest", 1_300, "37a5165b", "", 0),
+                &allow,
+                Some(&current),
+            )
+            .unwrap();
+        for endpoint in ["http://b", "http://a"] {
+            network.set_rpc_upgrade_endpoint(endpoint);
+            network
+                .observe_lightd_info_owned(
+                    "http://a",
+                    &info("regtest", 1_305, "77190ad9", "", 0),
+                    &allow,
+                    Some(&old),
+                )
+                .unwrap();
+            assert_eq!(network.activation_height(NetworkUpgrade::Nu7), None);
+        }
+    }
+
+    #[test]
+    fn route_change_revokes_upgrade_observation() {
+        let _route = crate::network_privacy::test_route_policy::lock_route_policy();
+        let network = WalletNetwork::Regtest;
+        configure_regtest_nu6_3_activation_height(400).unwrap();
+        network.set_rpc_upgrade_endpoint("http://a");
+        let observation = network.rpc_upgrade_observation("http://a");
+        crate::network_privacy::begin_tor_enable();
+        crate::network_privacy::disable_tor();
+        network
+            .observe_lightd_info_owned(
+                "http://a",
+                &info("regtest", 1_205, "77190ad9", "", 0),
+                &[NetworkUpgrade::Nu7],
+                Some(&observation),
+            )
+            .unwrap();
+        assert_eq!(network.activation_height(NetworkUpgrade::Nu7), None);
+        assert!(network.needs_rpc_upgrade_check_with_allowlist("http://a", &[NetworkUpgrade::Nu7]));
     }
 
     #[test]
@@ -559,28 +952,34 @@ mod regtest_tests {
             (info("regtest", 400, "77190ad9", "", 0), &allow[..]),
             (info("regtest", 1_500, "77190ad9", "", 0), &[][..]),
         ] {
-            network.observe_lightd_info_with_allowlist("http://a", &reply, list);
+            network
+                .observe_lightd_info_with_allowlist("http://a", &reply, list)
+                .unwrap();
             assert_eq!(network.activation_height(NetworkUpgrade::Nu7), None);
         }
 
         // Static Mainnet heights are immutable even if listed.
         let static_mainnet_nu7 = WalletNetwork::Main.activation_height(NetworkUpgrade::Nu7);
-        WalletNetwork::Main.observe_lightd_info_with_allowlist(
-            "https://lwd",
-            &info("main", 9_000_000, "77190ad9", "NU7", 9_000_100),
-            &allow,
-        );
+        WalletNetwork::Main
+            .observe_lightd_info_with_allowlist(
+                "https://lwd",
+                &info("main", 9_000_000, "77190ad9", "NU7", 9_000_100),
+                &allow,
+            )
+            .unwrap();
         assert_eq!(
             WalletNetwork::Main.activation_height(NetworkUpgrade::Nu7),
             static_mainnet_nu7
         );
 
         // Joining after activation anchors Nu7 at observed tip without altering earlier heights.
-        network.observe_lightd_info_with_allowlist(
-            "http://a",
-            &info("regtest", 1_500, "77190ad9", "", 0),
-            &allow,
-        );
+        network
+            .observe_lightd_info_with_allowlist(
+                "http://a",
+                &info("regtest", 1_500, "77190ad9", "", 0),
+                &allow,
+            )
+            .unwrap();
         assert_eq!(
             BranchId::for_height(&network, BlockHeight::from_u32(1_499)),
             BranchId::Nu6_3
@@ -591,27 +990,33 @@ mod regtest_tests {
         );
 
         // Same endpoint or lagging alternate endpoint cannot roll back.
-        network.observe_lightd_info_with_allowlist(
-            "http://a",
-            &info("regtest", 1_505, "37a5165b", "", 0),
-            &allow,
-        );
-        network.observe_lightd_info_with_allowlist(
-            "http://lagging",
-            &info("regtest", 1_490, "37a5165b", "", 0),
-            &allow,
-        );
+        network
+            .observe_lightd_info_with_allowlist(
+                "http://a",
+                &info("regtest", 1_505, "37a5165b", "", 0),
+                &allow,
+            )
+            .unwrap();
+        network
+            .observe_lightd_info_with_allowlist(
+                "http://lagging",
+                &info("regtest", 1_490, "37a5165b", "", 0),
+                &allow,
+            )
+            .unwrap();
         assert_eq!(
             network.activation_height(NetworkUpgrade::Nu7),
             Some(BlockHeight::from_u32(1_500))
         );
 
         // Switching to a non-lagging honest endpoint on a static branch clears the override.
-        network.observe_lightd_info_with_allowlist(
-            "http://honest",
-            &info("regtest", 1_505, "37a5165b", "", 0),
-            &allow,
-        );
+        network
+            .observe_lightd_info_with_allowlist(
+                "http://honest",
+                &info("regtest", 1_505, "37a5165b", "", 0),
+                &allow,
+            )
+            .unwrap();
         assert_eq!(network.activation_height(NetworkUpgrade::Nu7), None);
     }
 
@@ -625,11 +1030,13 @@ mod regtest_tests {
         let network = WalletNetwork::Regtest;
         let allow = [NetworkUpgrade::Nu7];
         assert!(network.needs_rpc_upgrade_check_with_allowlist("http://a", &allow));
-        network.observe_lightd_info_with_allowlist(
-            "http://a",
-            &info("regtest", 500, "37a5165b", "", 0),
-            &allow,
-        );
+        network
+            .observe_lightd_info_with_allowlist(
+                "http://a",
+                &info("regtest", 500, "37a5165b", "", 0),
+                &allow,
+            )
+            .unwrap();
         assert!(!network.needs_rpc_upgrade_check_with_allowlist("http://a", &allow));
         assert!(network.needs_rpc_upgrade_check_with_allowlist("http://b", &allow));
     }

@@ -86,6 +86,21 @@ void cancelLightwalletdSelection({required String selectionId}) => RustLib
     .api
     .crateApiWalletCancelLightwalletdSelection(selectionId: selectionId);
 
+/// Synchronously revoke metadata requests belonging to the previous endpoint.
+void setRpcUpgradeEndpoint({
+  required String network,
+  required String lightwalletdUrl,
+}) => RustLib.instance.api.crateApiWalletSetRpcUpgradeEndpoint(
+  network: network,
+  lightwalletdUrl: lightwalletdUrl,
+);
+
+/// Restore durable consensus history before wallet bootstrap.
+void configureRpcUpgradeStorage({required String directory}) => RustLib
+    .instance
+    .api
+    .crateApiWalletConfigureRpcUpgradeStorage(directory: directory);
+
 /// Get the connected chain upgrade state used to decide whether Ironwood is active.
 Future<ChainUpgradeStatus> getChainUpgradeStatus({
   required String lightwalletdUrl,

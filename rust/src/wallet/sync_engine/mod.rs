@@ -3905,6 +3905,7 @@ async fn run_sync_impl(
     let tor_route = crate::network_privacy::is_tor_desired();
     // A retry takes a fresh Tor circuit, so a bad exit does not fail every
     // attempt on the client's shared one.
+    let upgrade_observation = network.rpc_upgrade_observation(lightwalletd_url);
     let tip_scope = TipRequestScope::capture();
     let transport = if fresh_circuit {
         open_isolated_lwd_transport_until(lightwalletd_url, should_exit).await?
@@ -3930,7 +3931,9 @@ async fn run_sync_impl(
     if network.needs_rpc_upgrade_check(lightwalletd_url) {
         match unless_exiting(&should_exit, lwd::get_lightd_info(&mut client)).await {
             Some(Ok(info)) => {
-                network.observe_lightd_info(lightwalletd_url, &info);
+                network
+                    .observe_lightd_info(upgrade_observation, &info)
+                    .map_err(SyncError::db)?;
             }
             Some(Err(err)) => {
                 log::debug!(
