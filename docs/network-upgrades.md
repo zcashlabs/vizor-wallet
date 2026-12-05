@@ -215,6 +215,32 @@ Home shows the NU7 announcement once per network after the tip reaches
 activation. From then on the Ironwood announcement no longer shows. Wallets
 with no account born before activation skip it.
 
+## RPC activation history
+
+`WalletNetwork` may learn activation heights only for compiled-in upgrades in
+`ALLOWLISTED_RPC_UPGRADES` that have no static activation height. The production
+allowlist is currently empty. Unknown branches, mismatched chains and heights
+at or below a preceding upgrade are ignored; static schedules always win.
+
+Before wallet bootstrap, `configure_rpc_upgrade_storage` loads public consensus
+history from `rpc-upgrade-history.sqlite` in the app support directory. Heights,
+the source endpoint and its highest accepted tip commit together before the
+in-memory schedule changes. A storage error fails the observation without
+publishing it or marking the refresh successful. Wallet reset keeps this public
+network history. With an empty allowlist, no history file is opened.
+
+The selected endpoint is published synchronously by the failover provider.
+Metadata requests capture endpoint and route ownership before network work;
+application checks that ownership again under the history lock. Switching
+A → B → A still revokes the original A request. Probes never publish consensus
+observations. A non-lagging selected server reporting a static branch can clear
+a previous server's override, and that clear is durable too.
+
+An active upgrade cannot move into the future on a lagging announcement: the
+check uses the highest accepted tip, restored along with the height on restart.
+Transaction preflights recheck the 15-second tip cache after metadata refresh,
+fetching `GetLatestBlock` when the cached observation expired during the RPC.
+
 ## When the next upgrade is scheduled
 
 The hold, stop, expiry cap and copy follow from Common's activation heights

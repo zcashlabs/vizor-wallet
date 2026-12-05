@@ -397,3 +397,29 @@ async fn waiting_for_a_tip_never_holds_the_cache_mutex() {
         "cache mutex was held while awaiting lightwalletd"
     );
 }
+
+#[tokio::test]
+async fn cached_tip_expiring_during_upgrade_refresh_is_fetched_again() {
+    let _route = network_privacy::test_route_policy::lock_route_policy();
+    let _upgrades = crate::wallet::network::TestRpcUpgrades::enable();
+    let network = WalletNetwork::Regtest;
+    let server = CapturingLwd::start_with(Vec::new(), 1_300, |path| {
+        if path.ends_with("/GetLightdInfo") {
+            // Advance the cache fixture's age at the RPC boundary, without
+            // spending fifteen real seconds sleeping in a regression test.
+            with_cache(|cache| {
+                for entry in cache.entries.values_mut() {
+                    entry.observed_at -= TRANSACTION_TIP_MAX_AGE;
+                }
+            });
+        }
+    })
+    .await;
+    record_latest_block(&server.url, network, tip(1_200));
+    let refreshed = latest_block_for_transaction(&server.url, network)
+        .await
+        .unwrap();
+    assert_eq!(refreshed.height, 1_300);
+    assert_eq!(server.count("/GetLightdInfo"), 1);
+    assert_eq!(server.count("/GetLatestBlock"), 1);
+}

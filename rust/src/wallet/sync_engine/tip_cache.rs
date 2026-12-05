@@ -232,8 +232,8 @@ pub(crate) async fn latest_block_for_transaction(
         }
         let mut client = open_lwd_channel(lightwalletd_url).await?;
         refresh_rpc_upgrades_if_needed(&mut client, lightwalletd_url, network, scope).await?;
-        scope.ensure_current(|| false)?;
-        return Ok(tip);
+        return latest_block_after_upgrade_refresh(&mut client, lightwalletd_url, network, scope)
+            .await;
     }
     let mut client = open_lwd_channel(lightwalletd_url).await?;
     refresh_rpc_upgrades_if_needed(&mut client, lightwalletd_url, network, scope).await?;
@@ -249,7 +249,15 @@ pub(crate) async fn latest_block_for_transaction_with_client(
     scope: TipRequestScope,
 ) -> Result<BlockId, SyncError> {
     refresh_rpc_upgrades_if_needed(client, lightwalletd_url, network, scope).await?;
+    latest_block_after_upgrade_refresh(client, lightwalletd_url, network, scope).await
+}
 
+async fn latest_block_after_upgrade_refresh(
+    client: &mut CompactTxStreamerClient<Channel>,
+    lightwalletd_url: &str,
+    network: WalletNetwork,
+    scope: TipRequestScope,
+) -> Result<BlockId, SyncError> {
     if let Some(tip) = recent_transaction_tip(lightwalletd_url, network, scope)? {
         scope.ensure_current(|| false)?;
         return Ok(tip);
