@@ -31,7 +31,7 @@ static REGTEST_NU7_ACTIVATION_HEIGHT: AtomicU32 =
 
 const UNSET_RPC_HEIGHT: u32 = u32::MAX;
 const NETWORK_COUNT: usize = 3;
-const UPGRADE_COUNT: usize = 11;
+const UPGRADE_COUNT: usize = 12;
 const RPC_UPGRADE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 const UPGRADES_IN_ORDER: [NetworkUpgrade; UPGRADE_COUNT] = [
@@ -46,6 +46,7 @@ const UPGRADES_IN_ORDER: [NetworkUpgrade; UPGRADE_COUNT] = [
     NetworkUpgrade::Nu6_2,
     NetworkUpgrade::Nu6_3,
     NetworkUpgrade::Nu7,
+    NetworkUpgrade::Nu8,
 ];
 
 /// Compiled-in upgrades whose activation height may be learned from the active
@@ -62,9 +63,7 @@ const UPGRADES_IN_ORDER: [NetworkUpgrade; UPGRADE_COUNT] = [
 /// - Forward only: static heights are immutable, and RPC-learned heights must
 ///   strictly follow every prior upgrade height and never roll backward on the
 ///   same or a lagging server.
-const ALLOWLISTED_RPC_UPGRADES: &[NetworkUpgrade] = &[
-    // NetworkUpgrade::Nu8, // enable once zakura-protocol includes Nu8 (0x42e13092)
-];
+const ALLOWLISTED_RPC_UPGRADES: &[NetworkUpgrade] = &[NetworkUpgrade::Nu8];
 
 #[derive(Default)]
 struct RpcUpgradeMeta {
@@ -167,6 +166,7 @@ fn upgrade_slot(nu: NetworkUpgrade) -> usize {
         NetworkUpgrade::Nu6_2 => 8,
         NetworkUpgrade::Nu6_3 => 9,
         NetworkUpgrade::Nu7 => 10,
+        NetworkUpgrade::Nu8 => 11,
     }
 }
 
@@ -372,6 +372,7 @@ impl WalletNetwork {
                 | NetworkUpgrade::Nu6_2 => Some(BlockHeight::from_u32(1)),
                 NetworkUpgrade::Nu6_3 => Some(regtest_nu6_3_activation_height()),
                 NetworkUpgrade::Nu7 => regtest_nu7_activation_height(),
+                NetworkUpgrade::Nu8 => None,
             },
         }
     }
@@ -1022,9 +1023,11 @@ mod regtest_tests {
 
     #[test]
     fn rpc_upgrade_check_skips_when_unneeded_and_throttles_per_endpoint() {
-        assert!(!WalletNetwork::Main.needs_rpc_upgrade_check("https://lwd"));
+        assert!(!WalletNetwork::Main.needs_rpc_upgrade_check_with_allowlist("https://lwd", &[]));
+        assert!(WalletNetwork::Main.needs_rpc_upgrade_check("https://lwd"));
         assert!(upgrade_name_matches("Nu6_3", NetworkUpgrade::Nu6_3));
         assert!(upgrade_name_matches("NU6.3", NetworkUpgrade::Nu6_3));
+        assert!(upgrade_name_matches("NU8", NetworkUpgrade::Nu8));
         assert!(!upgrade_name_matches("", NetworkUpgrade::Nu7));
 
         let network = WalletNetwork::Regtest;
@@ -1039,5 +1042,57 @@ mod regtest_tests {
             .unwrap();
         assert!(!network.needs_rpc_upgrade_check_with_allowlist("http://a", &allow));
         assert!(network.needs_rpc_upgrade_check_with_allowlist("http://b", &allow));
+    }
+
+    #[test]
+    fn mainnet_learns_allowlisted_nu8_before_activation() {
+        let network = WalletNetwork::Main;
+        let nu7 = u32::from(network.activation_height(NetworkUpgrade::Nu7).unwrap());
+        let nu8 = nu7 + 50_000;
+
+        assert_eq!(network.activation_height(NetworkUpgrade::Nu8), None);
+        assert_eq!(
+            BranchId::for_height(&network, BlockHeight::from_u32(nu8)),
+            BranchId::Nu7
+        );
+
+        // Pre-activation announcement via upgradeName + upgradeHeight.
+        network.set_rpc_upgrade_endpoint("https://rpc.fastz.cash");
+        let obs = network.rpc_upgrade_observation("https://rpc.fastz.cash");
+        network
+            .observe_lightd_info(
+                obs,
+                &info("main", u64::from(nu8 - 100), "77190ad9", "NU8", u64::from(nu8)),
+            )
+            .unwrap();
+        assert_eq!(
+            network.activation_height(NetworkUpgrade::Nu8),
+            Some(BlockHeight::from_u32(nu8))
+        );
+        assert_eq!(
+            BranchId::for_height(&network, BlockHeight::from_u32(nu8 - 1)),
+            BranchId::Nu7
+        );
+        assert_eq!(
+            BranchId::for_height(&network, BlockHeight::from_u32(nu8)),
+            BranchId::Nu8
+        );
+    }
+
+    #[test]
+    fn mainnet_learns_allowlisted_nu8_on_cold_boot_after_activation() {
+        let network = WalletNetwork::Main;
+        let nu7 = u32::from(network.activation_height(NetworkUpgrade::Nu7).unwrap());
+        let nu8 = nu7 + 50_000;
+
+        network.set_rpc_upgrade_endpoint("https://rpc.fastz.cash");
+        let obs = network.rpc_upgrade_observation("https://rpc.fastz.cash");
+        network
+            .observe_lightd_info(obs, &info("main", u64::from(nu8 + 5), "42e13092", "", 0))
+            .unwrap();
+        assert_eq!(
+            BranchId::for_height(&network, BlockHeight::from_u32(nu8 + 5)),
+            BranchId::Nu8
+        );
     }
 }
