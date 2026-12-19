@@ -219,7 +219,8 @@ def dwell(stage):
         "restore",
         "quote",
         "sendMixed",
-        "compareResult",
+        "directResult",
+        "pirResult",
         "receivedDirect",
         "receivedPir",
     ):
@@ -316,7 +317,7 @@ def drive(services, args, folder, resources):
                     snapshot(image.with_name("share-" + image.name))
             else:
                 time.sleep(1.9 if recording else 0.25)
-        if "details" in event and (args.inspect or event["stage"] in ("refusedNotice", "compareResult")):
+        if "details" in event and (args.inspect or event["stage"] in ("refusedNotice", "directResult", "pirResult")):
             check_details(event, events, image if args.inspect else None)
         if "feeInfo" in event:
             click(event["feeInfo"])

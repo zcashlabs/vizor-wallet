@@ -157,7 +157,7 @@ def recover(readings, event, worker):
     # should last six frames, allowing capture jitter around the 200 ms clock.
     interior = runs[1:-1]
     require(len(interior) >= 2 * total, "less than two full UR cycles")
-    require(all(4 <= length <= 8 for _, length in interior), "irregular QR playback")
+    require(all(length == 6 for _, length in interior), "irregular QR playback")
     average = sum(n for _, n in interior) * 1000 / (FPS * len(interior))
     require(abs(average - 200) <= 5, "QR playback is not 5 fps")
     for start in (0, total):

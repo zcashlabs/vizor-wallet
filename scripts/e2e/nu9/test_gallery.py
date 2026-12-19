@@ -74,7 +74,7 @@ def _sample_rows():
     add(2, 2, "offline", "empty", amount=180000, txid=tx2, height=122)
     add(2, 3, "burst", "empty", amount=90000, txid=tx3, height=122)
     add(2, 4, "restoring", "empty")
-    add(2, 5, "restore", "morgan", pirRequests=0, sentRecovered=1, receivedCount=3, balance=510000)
+    add(2, 5, "restore", "morgan", pirRequests=0, sentRecovered=1, receivedCount=4, receivedPayments=3, changeNotes=1, sentFee=50000, balance=510000)
     add(2, 6, "history", "morgan", notes=4, expectedNotes=4, balance=510000, tipHash=block_hash)
 
     # Case 03
@@ -92,11 +92,12 @@ def _sample_rows():
     # Case 05
     add(5, 0, "burstMine", "bob", burstBlocks=4, burstActions=12)
     add(5, 1, "syncDirect", "bob", directFound=4)
-    add(5, 2, "syncPir", "carol", pirFound=4)
+    add(5, 2, "directResult", "bob", directFound=4, directRawBytes=55129, directZstdBytes=25455, directMs=8)
+    add(5, 3, "syncPir", "carol", pirFound=4)
     add(
-        5, 3, "compareResult", "bob",
-        directRawBytes=20000, directZstdBytes=10000, pirWireBytes=14000,
-        pirQueries=1, directMs=12, pirMs=28, tipHash=block_hash,
+        5, 4, "pirResult", "carol",
+        pirFound=4, pirWireBytes=56280, pirStreamBytes=55129, pirTotalBytes=111409,
+        pirQueries=1, pirMs=20, tipHash=block_hash,
     )
     return rows
 
@@ -123,7 +124,7 @@ class GalleryTests(unittest.TestCase):
     def test_five_cases_match_owners_stages_and_copy(self):
         self.assertEqual(len(STAGES), len(NAMES))
         self.assertEqual(len(STAGES), 5)
-        self.assertEqual(sum(len(s.split()) for s in STAGES.values()), 23)
+        self.assertEqual(sum(len(s.split()) for s in STAGES.values()), 24)
         self.assertEqual(STAGES.keys(), CASES.keys())
         self.assertEqual(STAGES.keys(), CAPTIONS.keys())
         source = Path(__file__).resolve().parents[3] / "lib/src/features/nu9/copy.json"
@@ -195,7 +196,7 @@ class GalleryTests(unittest.TestCase):
             manifest.write_text(json.dumps({"cases": cases}))
             files = load_site(site)
             self.assertNotIn("/evidence.json", files)
-            self.assertEqual(len(files), 1 + 4 + 5 + 23)
+            self.assertEqual(len(files), 1 + 4 + 5 + 24)
 
     @patch("record.click")
     def test_share_requires_fresh_matching_receipt(self, press):
@@ -250,8 +251,8 @@ class GalleryTests(unittest.TestCase):
             for n in range(1, 6)
         ]
         srt, ass = captions(cases)
-        self.assertEqual(srt.count(" --> "), 23)
-        self.assertEqual(ass.count("Dialogue: 0,"), 23)
+        self.assertEqual(srt.count(" --> "), 24)
+        self.assertEqual(ass.count("Dialogue: 0,"), 24)
 
 
 if __name__ == "__main__":

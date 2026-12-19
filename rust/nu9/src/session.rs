@@ -200,7 +200,9 @@ struct MorganState {
     uri: String,
     saved_tx_count: usize,
     saved_balance: u64,
+    sent_txid: String,
     sent_amount: u64,
+    sent_fee: u64,
     sent_memo: String,
 }
 
@@ -226,6 +228,7 @@ struct BurstState {
     direct_ms: u64,
     direct_found: u32,
     pir_wire_bytes: u64,
+    pir_stream_bytes: u64,
     pir_queries: u64,
     pir_ms: u64,
     pir_found: u32,
@@ -575,7 +578,9 @@ impl Session {
                     uri: morgan.uri.clone(),
                     saved_tx_count: 2,
                     saved_balance,
+                    sent_txid: txid2.clone(),
                     sent_amount: sent_amt,
+                    sent_fee: fee2,
                     sent_memo,
                 };
                 let res = json!({
@@ -683,12 +688,12 @@ impl Session {
                 self.stream.set_zstd_level(None);
 
                 let ovk = restored.hvk.ovk_hybrid();
-                let mut history = Vec::new();
+                let mut received_notes: Vec<(String, u32, u64, String)> = Vec::new();
+                let mut sent_entries: Vec<(String, u32, u64, u64, String)> = Vec::new();
+                let mut sent_txids = std::collections::HashSet::new();
                 let mut spent_or_change_seen = 0u64;
                 let mut received_count = 0usize;
-                let mut sent_recovered = 0usize;
-                let mut recovered_sent_memo = String::new();
-                let mut recovered_sent_amount = 0u64;
+                let mut change_notes = 0usize;
                 let mut offline_received_sum = 0u64;
 
                 for block in &blocks {
@@ -715,13 +720,7 @@ impl Session {
                                 }
                             }
                             received_count += 1;
-                            history.push(json!({
-                                "kind": "received",
-                                "txid": act.txid,
-                                "height": block.height,
-                                "value": val,
-                                "memo": memo_str,
-                            }));
+                            received_notes.push((act.txid.clone(), block.height, val, memo_str));
                         }
                         // 2) Try recovering sent outputs with ovk_hybrid (zero KEM secret!)
                         if let RecoveryOutcome::Hybrid { note, memo, .. } =
@@ -729,22 +728,22 @@ impl Session {
                         {
                             let memo_str = memo_prefix_str(&memo);
                             if memo_str == meta.sent_memo {
-                                sent_recovered += 1;
-                                recovered_sent_amount = note.value().inner();
-                                recovered_sent_memo = memo_str.clone();
-                                history.push(json!({
-                                    "kind": "sent",
-                                    "txid": act.txid,
-                                    "height": block.height,
-                                    "value": recovered_sent_amount,
-                                    "memo": memo_str,
-                                }));
+                                sent_txids.insert(act.txid.clone());
+                                sent_entries.push((
+                                    act.txid.clone(),
+                                    block.height,
+                                    note.value().inner(),
+                                    meta.sent_fee,
+                                    memo_str,
+                                ));
                             }
                         }
                     }
                 }
                 ensure!(
-                    sent_recovered == 1 && recovered_sent_amount == meta.sent_amount,
+                    sent_entries.len() == 1
+                        && sent_entries[0].0 == meta.sent_txid
+                        && sent_entries[0].2 == meta.sent_amount,
                     "ovk_hybrid failed to recover Morgan's sent payment"
                 );
                 ensure!(
@@ -756,6 +755,51 @@ impl Session {
                     spent_or_change_seen == expected_bal,
                     "restored balance mismatch: {spent_or_change_seen} != {expected_bal}"
                 );
+
+                // Build Activity list in chronological order without listing Morgan's
+                // own change output as a separate received payment.
+                let mut history_items: Vec<(u32, serde_json::Value)> = Vec::new();
+                let mut activity_net: i128 = 0;
+                for (txid, height, val, memo_str) in received_notes {
+                    if sent_txids.contains(&txid) {
+                        change_notes += 1;
+                        continue;
+                    }
+                    activity_net += i128::from(val);
+                    history_items.push((
+                        height,
+                        json!({
+                            "kind": "received",
+                            "txid": txid,
+                            "height": height,
+                            "value": val,
+                            "memo": memo_str,
+                        }),
+                    ));
+                }
+                for (txid, height, val, fee, memo_str) in &sent_entries {
+                    let total_debit = val + fee;
+                    activity_net -= i128::from(total_debit);
+                    history_items.push((
+                        *height,
+                        json!({
+                            "kind": "sent",
+                            "txid": txid,
+                            "height": height,
+                            "value": val,
+                            "fee": fee,
+                            "total": total_debit,
+                            "memo": memo_str,
+                        }),
+                    ));
+                }
+                history_items.sort_by_key(|(h, _)| *h);
+                ensure!(
+                    activity_net == i128::from(expected_bal),
+                    "Activity sum ({activity_net}) != restored balance ({expected_bal})"
+                );
+                let history: Vec<serde_json::Value> =
+                    history_items.into_iter().map(|(_, v)| v).collect();
                 let tip_hash = self.rpc.get_block_hash(tip).await?;
                 self.morgan = Some(restored);
                 let res_acct = self.morgan.as_ref().unwrap();
@@ -765,9 +809,12 @@ impl Session {
                     "digest": res_acct.digest,
                     "balance": expected_bal,
                     "receivedCount": received_count,
-                    "sentRecovered": sent_recovered,
-                    "sentAmount": recovered_sent_amount,
-                    "sentMemo": recovered_sent_memo,
+                    "receivedPayments": received_count - change_notes,
+                    "changeNotes": change_notes,
+                    "sentRecovered": sent_entries.len(),
+                    "sentAmount": sent_entries[0].2,
+                    "sentFee": meta.sent_fee,
+                    "sentMemo": sent_entries[0].4,
                     "transactions": history.len(),
                     "notes": history.len(),
                     "expectedNotes": history.len(),
@@ -1271,6 +1318,7 @@ impl Session {
                     direct_ms: 0,
                     direct_found: 0,
                     pir_wire_bytes: 0,
+                    pir_stream_bytes: 0,
                     pir_queries: 0,
                     pir_ms: 0,
                     pir_found: 0,
@@ -1341,6 +1389,7 @@ impl Session {
                     "directMs": burst.direct_ms,
                     "directFound": burst.direct_found,
                     "amount": total,
+                    "height": burst.end_height,
                     "tip": tip,
                 }))
             }
@@ -1349,6 +1398,8 @@ impl Session {
                 let burst = self.burst.as_mut().context("missing burst")?;
 
                 let before = self.net.stats().await?;
+                self.stream.reset_stats();
+                self.stream.set_zstd_level(None);
                 let t0 = Instant::now();
                 let engine = DiscoveryPirEngine::native_p8(self.net.genesis);
                 let mut pir_client = DiscoveryPirClient::new_http(&burst.pir_url, engine)?;
@@ -1360,6 +1411,7 @@ impl Session {
                     .stream
                     .fetch_full(burst.start_height, burst.end_height, false)
                     .await?;
+                let stream_stats = self.stream.stats();
                 let mut found_sum = 0u64;
                 for entry in &entries {
                     let payload = DiscoveryPayload1120 {
@@ -1399,20 +1451,26 @@ impl Session {
                     - before["pirTraffic"]["queryRequests"].as_u64().unwrap_or(0);
                 burst.pir_wire_bytes = after["pirTraffic"]["wireBytes"].as_u64().unwrap_or(0)
                     - before["pirTraffic"]["wireBytes"].as_u64().unwrap_or(0);
+                burst.pir_stream_bytes = stream_stats.wire_body_bytes;
                 burst.pir_ms = elapsed_ms.max(1);
                 burst.pir_found = entries.len() as u32;
                 let tip = self.rpc.get_block_count().await?;
+                let tip_hash = self.rpc.get_block_hash(tip).await?;
                 Ok(json!({
                     "burstStart": burst.start_height,
                     "burstEnd": burst.end_height,
                     "burstBlocks": burst.end_height - burst.start_height + 1,
                     "burstActions": burst.action_count,
                     "pirWireBytes": burst.pir_wire_bytes,
+                    "pirStreamBytes": burst.pir_stream_bytes,
+                    "pirTotalBytes": burst.pir_wire_bytes + burst.pir_stream_bytes,
                     "pirQueries": burst.pir_queries.max(1),
                     "pirMs": burst.pir_ms,
                     "pirFound": burst.pir_found,
                     "amount": found_sum,
+                    "height": burst.end_height,
                     "tip": tip,
+                    "tipHash": tip_hash,
                 }))
             }
             "syncSummary" => {
@@ -1430,6 +1488,8 @@ impl Session {
                     "directMs": burst.direct_ms,
                     "directFound": burst.direct_found,
                     "pirWireBytes": burst.pir_wire_bytes,
+                    "pirStreamBytes": burst.pir_stream_bytes,
+                    "pirTotalBytes": burst.pir_wire_bytes + burst.pir_stream_bytes,
                     "pirQueries": burst.pir_queries.max(1),
                     "pirMs": burst.pir_ms,
                     "pirFound": burst.pir_found,

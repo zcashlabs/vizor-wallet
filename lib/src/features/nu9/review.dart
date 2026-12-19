@@ -101,32 +101,37 @@ class _Recipients extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    Widget recipient(int index, String label, int amount) => Row(
-      children: [
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                context.demo(DemoLabel.recipient, index),
-                style: AppTypography.bodyLarge.copyWith(
-                  color: colors.text.accent,
+    Widget recipient(int index, String label, int amount) => Padding(
+      padding: const EdgeInsets.only(right: AppSpacing.xxs),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  context.demo(DemoLabel.recipient, index),
+                  style: AppTypography.bodyMedium.copyWith(
+                    color: colors.text.primary,
+                  ),
                 ),
-              ),
-              Text(
-                label,
-                style: AppTypography.bodyMedium.copyWith(
-                  color: colors.text.primary,
+                Text(
+                  label,
+                  style: AppTypography.bodySmall.copyWith(
+                    color: colors.text.secondary,
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
-        ),
-        Text(
-          _amount(amount, hidden),
-          style: AppTypography.bodyLarge.copyWith(color: colors.text.accent),
-        ),
-      ],
+          Text(
+            _amount(amount, hidden),
+            style: AppTypography.bodyMediumStrong.copyWith(
+              color: colors.text.accent,
+            ),
+          ),
+        ],
+      ),
     );
     return Column(
       children: [

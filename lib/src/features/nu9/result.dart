@@ -38,23 +38,11 @@ class _Result extends ConsumerWidget {
     }
     if (stage == Stage.burstMine) {
       return SendReviewContentColumn(
-        title: context.demo(DemoLabel.syncReadyTitle),
+        title: context.demo(DemoLabel.syncIdleTitle),
         titleStyle: AppTypography.headlineLarge,
         children: [
           const _Symbol(AppIcons.wallet),
-          _Hint(context.demo(DemoLabel.syncReadyHint)),
-        ],
-      );
-    }
-    if (stage == Stage.compareResult) {
-      return SendReviewContentColumn(
-        title: context.demo(DemoLabel.syncDoneTitle),
-        titleStyle: AppTypography.headlineLarge,
-        children: [
-          const _Symbol(AppIcons.checkCircle),
-          _Hint(context.demo(DemoLabel.syncDoneHint)),
-          _TechnicalDetails(screen),
-          _Action(screen, l.commonDone),
+          _Hint(context.demo(DemoLabel.noPayments)),
         ],
       );
     }
@@ -75,8 +63,10 @@ class _Result extends ConsumerWidget {
     final sent = stage == Stage.pay || stage == Stage.sendMixed;
     final hint = switch (stage) {
       Stage.incoming => context.demo(DemoLabel.directFound),
-      Stage.receivedDirect => context.demo(DemoLabel.directReceivedHint),
-      Stage.receivedPir => context.demo(DemoLabel.pirReceivedHint),
+      Stage.receivedDirect ||
+      Stage.directResult => context.demo(DemoLabel.directReceivedHint),
+      Stage.receivedPir ||
+      Stage.pirResult => context.demo(DemoLabel.pirReceivedHint),
       _ => null,
     };
     return SendReviewContentColumn(
@@ -125,17 +115,26 @@ class _Home extends StatelessWidget {
   Widget build(BuildContext context) {
     final d = screen.data;
     final l = context.l10n;
-    final entries = <(String, String, bool)>[
+    final entries = <(String, String?, String, bool)>[
       for (final item in (d['history'] as List).reversed)
-        (
-          item['kind'] == 'sent' ? l.activityTitleSent : l.commonReceived,
-          _amount(
-            item['value'] as int,
-            hidden,
-            incoming: item['kind'] != 'sent',
+        if (item['kind'] == 'sent')
+          (
+            l.activityTitleSent,
+            context.demo(
+              DemoLabel.sentFeeBreakdown,
+              _amount(item['value'] as int, hidden),
+              _amount((item['fee'] as int?) ?? 0, hidden),
+            ),
+            '\u2212${_amount((item['total'] as int?) ?? (item['value'] as int), hidden)}',
+            true,
+          )
+        else
+          (
+            l.commonReceived,
+            null,
+            _amount(item['value'] as int, hidden, incoming: true),
+            false,
           ),
-          item['kind'] == 'sent',
-        ),
     ];
     return SendReviewContentColumn(
       title: context.demo(DemoLabel.balance),
@@ -151,7 +150,7 @@ class _Home extends StatelessWidget {
 
 class _Activity extends StatelessWidget {
   const _Activity({required this.entries});
-  final List<(String, String, bool)> entries;
+  final List<(String, String?, String, bool)> entries;
 
   @override
   Widget build(BuildContext context) {
@@ -169,7 +168,7 @@ class _Activity extends StatelessWidget {
           padding: const EdgeInsets.all(AppSpacing.sm),
           children: [
             if (entries.isEmpty) _Hint(context.demo(DemoLabel.noPayments)),
-            for (final (label, amount, outgoing) in entries)
+            for (final (label, subtitle, amount, outgoing) in entries)
               Row(
                 children: [
                   AppIcon(
@@ -181,11 +180,23 @@ class _Activity extends StatelessWidget {
                   ),
                   const SizedBox(width: AppSpacing.s),
                   Expanded(
-                    child: Text(
-                      label,
-                      style: AppTypography.bodyLarge.copyWith(
-                        color: c.text.accent,
-                      ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          label,
+                          style: AppTypography.bodyLarge.copyWith(
+                            color: c.text.accent,
+                          ),
+                        ),
+                        if (subtitle != null)
+                          Text(
+                            subtitle,
+                            style: AppTypography.bodyMedium.copyWith(
+                              color: c.text.primary,
+                            ),
+                          ),
+                      ],
                     ),
                   ),
                   Text(

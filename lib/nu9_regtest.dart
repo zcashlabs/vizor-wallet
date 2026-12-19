@@ -6,6 +6,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:window_manager/window_manager.dart';
 
@@ -13,8 +14,10 @@ import 'app.dart' show initializeZcashWalletRuntime;
 import 'src/core/l10n/app_language.dart';
 import 'src/core/l10n/locale_typography.dart';
 import 'src/core/logging/log_redaction.dart';
+import 'src/core/profile_pictures.dart';
 import 'src/core/theme/app_theme_host.dart';
 import 'src/core/theme/legacy_material_theme.dart';
+import 'src/core/widgets/app_icon.dart';
 import 'src/features/nu9/copy.dart';
 import 'src/features/nu9/flow.dart';
 import 'src/features/nu9/screen.dart';
@@ -88,7 +91,50 @@ class _SessionState extends State<_Session> {
   @override
   void initState() {
     super.initState();
-    unawaited(_advance());
+    unawaited(_warmupAndStart());
+  }
+
+  Future<void> _warmupAndStart() async {
+    // Precache every avatar PNG and SVG symbol used across the 5 cases so no
+    // state transition ever shows a 1-frame missing-asset pop-in (N4).
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      for (final account in Account.values) {
+        final opt = findProfilePictureOption(account.avatar);
+        if (opt != null) {
+          await precacheImage(AssetImage(opt.assetPath), context);
+        }
+      }
+      for (final name in const [
+        AppIcons.arrowTopRight,
+        AppIcons.arrowBottomLeft,
+        AppIcons.checkCircle,
+        AppIcons.shieldKeyhole,
+        AppIcons.lock,
+        AppIcons.importWallet,
+        AppIcons.wallet,
+        AppIcons.copy,
+        AppIcons.share,
+        AppIcons.expand,
+        AppIcons.collapsed,
+        AppIcons.help,
+        AppIcons.eye,
+        AppIcons.eyeClosed,
+        AppIcons.chevronForward,
+      ]) {
+        final loader = SvgAssetLoader('assets/icons/$name.svg');
+        await svg.cache.putIfAbsent(
+          loader.cacheKey(null),
+          () => loader.loadBytes(null),
+        );
+      }
+      const logoLoader = SvgAssetLoader('assets/icons/vizor_logo.svg');
+      await svg.cache.putIfAbsent(
+        logoLoader.cacheKey(null),
+        () => logoLoader.loadBytes(null),
+      );
+      if (mounted) unawaited(_advance());
+    });
   }
 
   @override
@@ -190,8 +236,11 @@ class _SessionState extends State<_Session> {
           'rejected',
           'coinbaseExempt',
           'receivedCount',
+          'receivedPayments',
+          'changeNotes',
           'sentRecovered',
           'sentAmount',
+          'sentFee',
           'transactions',
           'notes',
           'expectedNotes',
@@ -199,6 +248,8 @@ class _SessionState extends State<_Session> {
           'registryHttp',
           'discoveryRequests',
           'pirWireBytes',
+          'pirStreamBytes',
+          'pirTotalBytes',
           'pirQueries',
           'pirMs',
           'pirFound',

@@ -28,9 +28,9 @@ CASES = {
     ),
     3: (
         "Protect against downgrade payments",
-        "A legacy sender sends an ECDH-only (4, 0) payment to Sam’s hybrid address. Vizor detects it statelessly, holds it outside the spendable balance with a neutral-shield warning, and sweeps it to a hybrid (4, 2) note. Shielded coinbase exemption is verified.",
+        "A legacy sender sends an ECDH-only (4, 0) payment to Sam’s hybrid address. Vizor detects it statelessly, holds it outside the spendable balance with a neutral-shield warning, and sweeps it to a hybrid (4, 2) note. Coinbase exemption is verified by re-scanning the same action with is_coinbase = true.",
         "refusedNotice",
-        "Warning|Review move|Moving|Protected",
+        "Held payment|Review move|Moving|Protected",
     ),
     4: (
         "One payment, two wallet styles",
@@ -40,9 +40,9 @@ CASES = {
     ),
     5: (
         "Compare wallet sync methods",
-        "Four mined zakurad blocks carrying 12 Ironwood (4, 2) 1,120-byte actions are synced by Bob (direct HTTP streaming, uncompressed and zstd) and Carol (opt-in Native P8 Discovery PIR) on identical blocks.",
-        "compareResult",
-        "Ready|Direct sync|Lookup sync|Summary",
+        "Four mined zakurad blocks carrying 12 Ironwood (4, 2) 1,120-byte actions are synced by Bob (direct HTTP streaming, raw and zstd) and Carol (opt-in Native P8 Discovery PIR plus full-block follow-up fetch for trial decryption) on identical blocks. Each wallet sees only its own result and metrics.",
+        "pirResult",
+        "Idle|Direct sync|Bob received|Lookup sync|Carol received",
     ),
 }
 
@@ -126,13 +126,15 @@ def inspect_video(path):
 
 
 def keyframe(video, image, event, until):
+    # Capture spinner states later in their rotation so the arc is clearly visible (N3).
+    offset = 1.65 if event["stage"] in ("restoring", "sweeping", "syncDirect", "syncPir") else 1.0
     run(
         "ffmpeg",
         "-nostdin",
         "-v",
         "error",
         "-ss",
-        str(event["time"] + 1.0),
+        str(event["time"] + offset),
         "-threads",
         "4",
         "-i",
@@ -176,12 +178,13 @@ def measurements(number, events):
                 "Stream bytes (raw / zstd)": f"{last['rawWireBytes']:,} / {last['zstdWireBytes']:,} B",
             }
         case 2:
+            r = steps["restore"]
             return {
                 "PIR requests during restore": last["pirRequests"],
-                "Received notes recovered": steps["restore"]["receivedCount"],
-                "Sent notes recovered (ovk_hybrid)": steps["restore"]["sentRecovered"],
+                "Received notes recovered": f"{r['receivedPayments']} payments + {r['changeNotes']} change note",
+                "Sent notes recovered (ovk_hybrid)": r["sentRecovered"],
                 "Recovered balance": amount(last["balance"]),
-                "Stream bytes (raw / zstd)": f"{steps['restore']['rawWireBytes']:,} / {steps['restore']['zstdWireBytes']:,} B",
+                "Stream bytes (raw / zstd)": f"{r['rawWireBytes']:,} / {r['zstdWireBytes']:,} B",
             }
         case 3:
             return {
@@ -202,12 +205,16 @@ def measurements(number, events):
                 "Carol PIR queries": steps["receivedPir"]["discoveryRequests"],
             }
         case 5:
+            d = steps["directResult"]
+            p = steps["pirResult"]
             return {
-                "Burst blocks / txs / actions": f"{last['burstBlocks']} / {last['burstTxs']} / {last['burstActions']}",
-                "Direct stream (raw JSON)": f"{last['directRawBytes']:,} B ({last['directMs']} ms)",
-                "Direct stream (zstd lvl 3)": f"{last['directZstdBytes']:,} B",
-                "Discovery PIR (Native P8)": f"{last['pirWireBytes']:,} B ({last['pirQueries']} query, {last['pirMs']} ms)",
-                "Bob / Carol notes found": f"{last['directFound']} / {last['pirFound']}",
+                "Burst blocks / txs / actions": f"{steps['burstMine']['burstBlocks']} / {steps['burstMine']['burstTxs']} / {steps['burstMine']['burstActions']}",
+                "Direct stream (raw JSON)": f"{d['directRawBytes']:,} B ({d['directMs']} ms)",
+                "Direct stream (zstd lvl 3)": f"{d['directZstdBytes']:,} B",
+                "Discovery PIR (Native P8)": f"{p['pirWireBytes']:,} B ({p['pirQueries']} query)",
+                "PIR follow-up block fetch": f"{p['pirStreamBytes']:,} B (raw JSON)",
+                "Discovery PIR total (wire)": f"{p['pirTotalBytes']:,} B ({p['pirMs']} ms)",
+                "Bob / Carol notes found": f"{d['directFound']} / {p['pirFound']}",
             }
         case _:
             raise ValueError("Unknown case")
@@ -249,7 +256,7 @@ def card(case):
       <div class="card-head">
         <span class="badge">Pass</span>
         <span class="length">{case["seconds"]:.1f} s</span>
-        <a class="direct" href="{case["file"]}" target="_blank" rel="noopener">Direct MP4 ↗</a>
+        <a class="direct" href="{case["file"]}" target="_blank" rel="noopener">Open MP4 ↗</a>
         <a class="save" href="{case["file"]}" download="{download_name(n, title)}">Save MP4</a>
       </div>
       <h2 id="heading-{n:02}"><a href="#flow-{n:02}">{n:02}. {escape(title)}</a></h2>

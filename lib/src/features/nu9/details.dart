@@ -44,6 +44,9 @@ class _TechnicalDetailsState extends State<_TechnicalDetails> {
     final numbers = NumberFormat.decimalPattern(
       Localizations.localeOf(context).toLanguageTag(),
     );
+    final owner = widget.screen.owner;
+    final showDirectRows = owner == Account.bob;
+    final showPirRows = owner == Account.carol;
     final height = d['height'] ?? (d['txid'] == null ? d['tip'] : null);
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -97,38 +100,49 @@ class _TechnicalDetailsState extends State<_TechnicalDetails> {
               if (d['coinbaseExempt'] == true)
                 ReviewListRow(
                   label: context.demo(DemoLabel.coinbaseCheck),
-                  value: context.demo(DemoLabel.passed),
+                  value: context.demo(DemoLabel.allowed),
                 ),
               if (d['sentRecovered'] case final int count)
                 ReviewListRow(
                   label: context.demo(DemoLabel.sentRecovered),
                   value: numbers.format(count),
                 ),
-              if (d['directRawBytes'] case final int bytes)
-                ReviewListRow(
-                  label: context.demo(DemoLabel.directDownloadBytes),
-                  value: '${numbers.format(bytes)} B',
-                ),
-              if (d['directZstdBytes'] case final int bytes)
-                ReviewListRow(
-                  label: context.demo(DemoLabel.compactDownloadBytes),
-                  value: '${numbers.format(bytes)} B',
-                ),
-              if (d['pirWireBytes'] case final int bytes)
-                ReviewListRow(
-                  label: context.demo(DemoLabel.lookupDownloadBytes),
-                  value: '${numbers.format(bytes)} B',
-                ),
-              if (d['directMs'] case final int ms)
-                ReviewListRow(
-                  label: context.demo(DemoLabel.directTime),
-                  value: '${numbers.format(ms)} ms',
-                ),
-              if (d['pirMs'] case final int ms)
-                ReviewListRow(
-                  label: context.demo(DemoLabel.lookupTime),
-                  value: '${numbers.format(ms)} ms',
-                ),
+              if (showDirectRows)
+                if (d['directRawBytes'] case final int bytes)
+                  ReviewListRow(
+                    label: context.demo(DemoLabel.directDownloadBytes),
+                    value: '${numbers.format(bytes)} B',
+                  ),
+              if (showDirectRows)
+                if (d['directZstdBytes'] case final int bytes)
+                  ReviewListRow(
+                    label: context.demo(DemoLabel.compactDownloadBytes),
+                    value: '${numbers.format(bytes)} B',
+                  ),
+              if (showDirectRows)
+                if (d['directMs'] case final int ms)
+                  ReviewListRow(
+                    label: context.demo(DemoLabel.directTime),
+                    value: '${numbers.format(ms)} ms',
+                  ),
+              if (showPirRows)
+                if (d['pirWireBytes'] case final int bytes)
+                  ReviewListRow(
+                    label: context.demo(DemoLabel.lookupDownloadBytes),
+                    value: '${numbers.format(bytes)} B',
+                  ),
+              if (showPirRows)
+                if (d['pirStreamBytes'] case final int bytes)
+                  ReviewListRow(
+                    label: context.demo(DemoLabel.blockDownloadBytes),
+                    value: '${numbers.format(bytes)} B',
+                  ),
+              if (showPirRows)
+                if (d['pirMs'] case final int ms)
+                  ReviewListRow(
+                    label: context.demo(DemoLabel.lookupTime),
+                    value: '${numbers.format(ms)} ms',
+                  ),
             ],
           ),
       ],
@@ -136,18 +150,20 @@ class _TechnicalDetailsState extends State<_TechnicalDetails> {
   }
 }
 
-class _Notice extends StatelessWidget {
+class _Notice extends ConsumerWidget {
   const _Notice(this.screen);
   final Nu9Screen screen;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final hidden = ref.watch(privacyModeProvider);
+    final held = _amount(screen.data['amount'] as int, hidden);
     return SendReviewContentColumn(
       title: context.demo(DemoLabel.refusedTitle),
       titleStyle: AppTypography.headlineLarge,
       children: [
         const _Symbol(AppIcons.shieldKeyhole),
-        _Hint(context.demo(DemoLabel.refusedBody)),
+        _Hint(context.demo(DemoLabel.refusedBody, held)),
         _TechnicalDetails(screen),
         _Action(screen, context.demo(DemoLabel.moveToProtected)),
       ],

@@ -30,11 +30,12 @@ enum Stage {
   sendMixed,
   receivedDirect,
   receivedPir,
-  // Case 05 — High-volume sync comparison
+  // Case 05 — High-volume sync comparison (strict owner isolation)
   burstMine,
   syncDirect,
+  directResult,
   syncPir,
-  compareResult;
+  pirResult;
 
   bool get isQr => this == request;
   bool get hasCopy => isQr;
@@ -92,8 +93,9 @@ enum Scenario {
   syncCompare([
     Stage.burstMine,
     Stage.syncDirect,
+    Stage.directResult,
     Stage.syncPir,
-    Stage.compareResult,
+    Stage.pirResult,
   ]);
 
   const Scenario(this.steps);
@@ -118,7 +120,10 @@ enum Scenario {
       Stage.receivedPir => Account.carol,
       _ => Account.alice,
     },
-    syncCompare => stage == Stage.syncPir ? Account.carol : Account.bob,
+    syncCompare =>
+      stage == Stage.syncPir || stage == Stage.pirResult
+          ? Account.carol
+          : Account.bob,
   };
 }
 

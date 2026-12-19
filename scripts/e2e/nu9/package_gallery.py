@@ -44,10 +44,11 @@ CAPTIONS = {
         "Carol finds her payment privately.",
     ],
     5: [
-        "Four blocks of payments are ready.",
+        "Bob has no new payments yet.",
         "Bob syncs directly from the network.",
+        "Bob receives his payments directly.",
         "Carol syncs using private lookup.",
-        "Both wallets found every payment.",
+        "Carol finds her payments privately.",
     ],
 }
 

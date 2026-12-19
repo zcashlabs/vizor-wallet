@@ -236,11 +236,12 @@ class Nu9Wallet {
       Stage.sendMixed => await _invoke('sendMixed', amount: _mixedBobAmount),
       Stage.receivedDirect => await _invoke('receiveMixedDirect'),
       Stage.receivedPir => await _invoke('receiveMixedPir'),
-      // Case 05
+      // Case 05 (strict owner isolation: Bob direct, Carol lookup)
       Stage.burstMine => await _invoke('mineBurst'),
       Stage.syncDirect => await _invoke('runDirectSync'),
+      Stage.directResult => {..._last},
       Stage.syncPir => await _invoke('runPirSync'),
-      Stage.compareResult => await _invoke('syncSummary'),
+      Stage.pirResult => {..._last},
     };
     if (stage == scenario.steps.last) {
       final agree = await _invoke('agree');

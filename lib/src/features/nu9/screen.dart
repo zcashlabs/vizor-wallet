@@ -95,7 +95,8 @@ class Nu9Screen extends StatelessWidget {
     Stage.receivedDirect ||
     Stage.receivedPir ||
     Stage.burstMine ||
-    Stage.compareResult => _Result(this),
+    Stage.directResult ||
+    Stage.pirResult => _Result(this),
   };
 
   @override
@@ -176,6 +177,7 @@ class _Presenter extends StatelessWidget {
       Stage.offline => context.demo(DemoLabel.offlineEvent),
       Stage.burst => context.demo(DemoLabel.arrivalEvent),
       Stage.burstMine => context.demo(DemoLabel.burstEvent),
+      Stage.pirResult => context.demo(DemoLabel.bothFoundEvent),
       _ => null,
     };
     final action = switch (stage) {
