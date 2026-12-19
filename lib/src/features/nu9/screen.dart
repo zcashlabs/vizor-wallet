@@ -43,10 +43,8 @@ class Nu9Screen extends StatelessWidget {
     required this.data,
     required this.onNext,
     required this.busy,
-    required this.copyGift,
     required this.share,
     required this.onCopied,
-    required this.onRegister,
     required this.copied,
     this.actionKey,
     this.copyKey,
@@ -61,10 +59,8 @@ class Nu9Screen extends StatelessWidget {
   final int step;
   final Evidence data;
   final VoidCallback onNext;
-  final Future<void> Function() copyGift;
   final Future<ShareResult> Function(ShareParams) share;
   final VoidCallback onCopied;
-  final VoidCallback onRegister;
   final bool busy;
   final bool copied;
   final Key? actionKey;
@@ -79,55 +75,27 @@ class Nu9Screen extends StatelessWidget {
   Account get owner => scenario.owner(stage);
 
   Widget _body() => switch (stage) {
-    Stage.request ||
-    Stage.short ||
-    Stage.unlock ||
-    Stage.newKey ||
-    Stage.diversify => _Receive(this),
-    Stage.paste ||
-    Stage.lookup ||
-    Stage.channel ||
-    Stage.secondReview ||
-    Stage.thirdReview ||
-    Stage.registerReview ||
-    Stage.giftDraft ||
-    Stage.open ||
-    Stage.quote => _Review(this),
-    Stage.sponsor ||
-    Stage.batch ||
-    Stage.available ||
-    Stage.lookingUp ||
-    Stage.verified ||
-    Stage.sweep ||
-    Stage.restoring ||
+    Stage.request => _Receive(this),
+    Stage.paste || Stage.sweepReview || Stage.quote => _Review(this),
     Stage.wipe ||
     Stage.offline ||
-    Stage.burst => _Progress(this),
-    Stage.stale ||
-    Stage.wrongKey ||
-    Stage.badHint ||
-    Stage.downgrade => _Notice(this),
+    Stage.burst ||
+    Stage.restoring ||
+    Stage.sweeping ||
+    Stage.syncDirect ||
+    Stage.syncPir => _Progress(this),
+    Stage.refusedNotice => _Notice(this),
     Stage.pay ||
     Stage.incoming ||
-    Stage.paidShort ||
-    Stage.first ||
-    Stage.second ||
-    Stage.third ||
-    Stage.synced ||
-    Stage.register ||
-    Stage.payFresh ||
-    Stage.receivedFresh ||
-    Stage.gift ||
-    Stage.claimed ||
     Stage.backup ||
     Stage.restore ||
     Stage.history ||
-    Stage.fork ||
-    Stage.separate ||
-    Stage.rejoin ||
-    Stage.retry ||
+    Stage.swept ||
     Stage.sendMixed ||
-    Stage.receivedMixed => _Result(this),
+    Stage.receivedDirect ||
+    Stage.receivedPir ||
+    Stage.burstMine ||
+    Stage.compareResult => _Result(this),
   };
 
   @override
@@ -204,32 +172,23 @@ class _Presenter extends StatelessWidget {
     final stage = screen.stage;
     final step = screen.step;
     final event = switch (stage) {
-      Stage.gift => context.demo(DemoLabel.giftHidden),
       Stage.wipe => context.demo(DemoLabel.deleteEvent),
       Stage.offline => context.demo(DemoLabel.offlineEvent),
-      Stage.burst => context.demo(
-        DemoLabel.arrivalEvent,
-        (screen.data['count'] as int) + 1,
-      ),
-      Stage.separate => context.demo(DemoLabel.splitEvent),
-      Stage.rejoin => context.demo(DemoLabel.connectEvent),
+      Stage.burst => context.demo(DemoLabel.arrivalEvent),
+      Stage.burstMine => context.demo(DemoLabel.burstEvent),
       _ => null,
     };
     final action = switch (stage) {
-      Stage.request ||
-      Stage.short ||
-      Stage.unlock when step + 1 < flow.steps.length => context.demo(
+      Stage.request when step + 1 < flow.steps.length => context.demo(
         DemoLabel.switchTo,
         context.demo(
           DemoLabel.values.byName(flow.owner(flow.steps[step + 1]).labelKey),
         ),
       ),
-      Stage.gift => context.demo(DemoLabel.openGift),
       Stage.backup => context.demo(DemoLabel.delete),
       Stage.wipe => context.demo(DemoLabel.arrival),
       Stage.offline => context.demo(DemoLabel.moreArrivals),
-      Stage.fork => context.demo(DemoLabel.split),
-      Stage.separate => context.demo(DemoLabel.connect),
+      Stage.burstMine => context.demo(DemoLabel.compareSync),
       _ => context.demo(DemoLabel.next),
     };
     return SizedBox(
@@ -364,15 +323,7 @@ class _WalletHeader extends ConsumerWidget {
 
 final _ticker = ZcashNetwork.regtest.currencyTicker;
 
-// The end of a short receiver encodes a small directory position. Include
-// more of the preceding key material so two addresses are easier to compare.
-String _addressPreview(String text) {
-  if (text.length != 106) return truncatedLongAddress(text);
-  return [
-    text.substring(0, 10),
-    text.substring(text.length - 16),
-  ].join(kTruncatedAddressSeparator);
-}
+String _addressPreview(String text) => truncatedLongAddress(text);
 
 String _draft(int value) => '${formatZecAmount(BigInt.from(value))} $_ticker';
 

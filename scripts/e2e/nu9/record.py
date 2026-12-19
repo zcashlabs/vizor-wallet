@@ -191,7 +191,7 @@ def check_details(event, events, image=None):
             snapshot(image.with_name(("open-" if opened else "closed-") + image.name))
         else:
             time.sleep(3.8 if opened else 1.0)
-    if event["stage"] == "wrongKey":
+    if event["stage"] == "refusedNotice":
         event["detailsChecked"] = True
 
 
@@ -213,21 +213,18 @@ def dwell(stage):
     if stage == "request":
         return 7.2  # two entire 13-part cycles plus decoder/recording margin
     if stage in (
-        "short",
-        "unlock",
+        "refusedNotice",
+        "swept",
         "history",
-        "retry",
-        "sendMixed",
+        "restore",
         "quote",
-        "stale",
-        "wrongKey",
-        "badHint",
-        "downgrade",
-        "newKey",
-        "claimed",
+        "sendMixed",
+        "compareResult",
+        "receivedDirect",
+        "receivedPir",
     ):
-        return 4.3
-    return 3.3
+        return 3.8
+    return 3.2
 
 
 def drive(services, args, folder, resources):
@@ -319,7 +316,7 @@ def drive(services, args, folder, resources):
                     snapshot(image.with_name("share-" + image.name))
             else:
                 time.sleep(1.9 if recording else 0.25)
-        if "details" in event and (args.inspect or event["stage"] == "wrongKey"):
+        if "details" in event and (args.inspect or event["stage"] in ("refusedNotice", "compareResult")):
             check_details(event, events, image if args.inspect else None)
         if "feeInfo" in event:
             click(event["feeInfo"])
@@ -342,12 +339,12 @@ def drive(services, args, folder, resources):
         raise RuntimeError("incomplete run")
     if app.wait(timeout=20):
         raise RuntimeError("Vizor exited abnormally")
-    print(f"PASS: {len(frames)} verified wallet states across all ten cases")
+    print(f"PASS: {len(frames)} verified wallet states across all five cases")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ziggura", type=Path, required=True)
+    parser.add_argument("--zakurad", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
         "--inspect", action="store_true", help="capture every state as a PNG instead of recording"
@@ -356,7 +353,7 @@ def main():
     args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     with (
-        live(args.ziggura.resolve(), BUNDLE / "libexec/vizor-nu9") as services,
+        live(args.zakurad.resolve(), BUNDLE / "libexec/vizor-nu9") as services,
         ExitStack() as resources,
     ):
         drive(services, args, args.output, resources)

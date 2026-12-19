@@ -77,7 +77,6 @@ class _SessionState extends State<_Session> {
   bool _busy = false;
   bool _failed = false;
   bool _copied = false;
-  bool _registrationOnly = false;
   Timer? _timer;
   GlobalKey _action = GlobalKey();
   GlobalKey _copy = GlobalKey();
@@ -98,8 +97,6 @@ class _SessionState extends State<_Session> {
     super.dispose();
   }
 
-  // The recorder clicks real, rendered controls. Report their centres instead
-  // of hard-coding positions that depend on the label, font and layout.
   List<int> _center(GlobalKey key, {bool trailingIcon = false}) {
     final box = key.currentContext!.findRenderObject()! as RenderBox;
     final local = trailingIcon
@@ -111,20 +108,14 @@ class _SessionState extends State<_Session> {
     return [point.dx.round(), point.dy.round()];
   }
 
-  Future<void> _advance({bool register = false}) async {
+  Future<void> _advance() async {
     if (_busy || _failed) return;
     _timer?.cancel();
     setState(() => _busy = true);
     var index = _case;
     var step = _step + 1;
-    if (register) {
-      // The manual shortcut skips the first payment. Later scenarios rely
-      // on that payment, so this path ends after the short address is ready.
-      _registrationOnly = true;
-      index = Scenario.relay.index;
-      step = 0;
-    } else if (step == Scenario.values[index].steps.length) {
-      index = _registrationOnly ? Scenario.values.length : index + 1;
+    if (step == Scenario.values[index].steps.length) {
+      index += 1;
       step = 0;
     }
     try {
@@ -132,8 +123,6 @@ class _SessionState extends State<_Session> {
         await widget.wallet.close();
         stdout.writeln('NU9_DONE');
         await stdout.flush();
-        // Match SigningShutdownHost on Linux. Destroying the GTK window
-        // during presentation tears down Flutter's implicit view too early.
         exit(0);
       }
       final scenario = Scenario.values[index];
@@ -149,24 +138,16 @@ class _SessionState extends State<_Session> {
         _action = GlobalKey();
         _copy = GlobalKey();
       });
-      // Allow-list the evidence sent to the X11 runner. No links, seeds or
-      // account payloads are ever written to its log.
       await WidgetsBinding.instance.endOfFrame;
       if (!mounted) return;
       final payload = paymentPayload(stage, data);
-      // Some screens present an earlier result. Count network traffic only
-      // at the operation that produced it, even when the review reuses it.
-      final reused =
-          stage == Stage.short ||
-          stage == Stage.history ||
-          stage == Stage.registerReview ||
-          (stage == Stage.lookup && scenario == Scenario.contact);
       final evidence = {
         'case': scenario.id,
         'step': step,
         'stage': stage.name,
         'owner': scenario.owner(stage).name,
-        if (!stage.automatic) 'action': _center(_action),
+        if (!stage.automatic && _action.currentContext != null)
+          'action': _center(_action),
         if (stage.hasCopy) 'copy': _center(_copy),
         if (stage.isQr) 'share': _center(_share),
         if (_details.currentContext != null) 'details': _center(_details),
@@ -179,68 +160,68 @@ class _SessionState extends State<_Session> {
           'tipHash',
           'height',
           'txid',
+          'funding',
           'amount',
-          'card',
+          'grossAmount',
           'balance',
           'fee',
           'bytes',
           'keyBytes',
-          'keyActionBytes',
+          'rawReceiverBytes',
+          'rawReceiverUrParts',
+          'uriUrParts',
+          'uriBytes',
+          'bech32mChars',
+          'bech32mRegtestChars',
           'registered',
-          'boundary',
-          'count',
-          'rowEntries',
-          'overflowEntries',
-          'expectedNotes',
           'pending',
-          'registration',
-          'extra',
-          'index',
           'outputs',
-          'rank',
-          'depth',
-          'keys',
-          'confirmations',
-          'selfCheck',
-          'variant',
-          'counter',
-          'tag',
-          'erased',
-          'spans',
-          'notes',
-          'transactions',
-          'registry',
-          'discovery',
-          'parity',
-          'rejected',
           'logical',
+          'ironwoodLogical',
+          'inputLogical',
           'marginal',
-          'legacy',
+          'extra',
           'pq',
+          'pirAmount',
           'change',
-          'bits',
-          'fork',
-          'orphan',
-          'funding',
-          'padding',
+          'variant',
+          'erased',
+          'refused',
+          'rejected',
+          'coinbaseExempt',
+          'receivedCount',
+          'sentRecovered',
+          'sentAmount',
+          'transactions',
+          'notes',
+          'expectedNotes',
+          'pirRequests',
+          'registryHttp',
+          'discoveryRequests',
+          'pirWireBytes',
+          'pirQueries',
+          'pirMs',
+          'pirFound',
+          'rawWireBytes',
+          'zstdWireBytes',
+          'directRawBytes',
+          'directZstdBytes',
+          'directMs',
+          'directFound',
+          'burstStart',
+          'burstEnd',
+          'burstBlocks',
+          'burstTxs',
+          'burstActions',
+          'deliveryLen',
         ])
           if (data.containsKey(key)) key: data[key],
-        if (!reused)
-          for (final field in const [
-            'queries',
-            'registryRequests',
-            'discoveryRequests',
-            'overflowRequests',
-            'registryHttp',
-            'relaySubmissions',
-          ])
-            if (data.containsKey(field)) field: data[field],
       };
       stdout.writeln(
         'NU9_FRAME ${jsonEncode(evidence)}',
       ); // l10n-ignore: runner protocol
       if (stage.automatic) {
-        _timer = Timer(const Duration(milliseconds: 4000), _advance);
+        _timer = Timer(const Duration(milliseconds: 3400), _advance);
       }
     } catch (error, trace) {
       stderr.writeln(
@@ -265,7 +246,6 @@ class _SessionState extends State<_Session> {
       step: _step,
       data: _data!,
       onNext: _advance,
-      onRegister: () => _advance(register: true),
       actionKey: _action,
       copyKey: _copy,
       shareKey: _share,
@@ -283,7 +263,6 @@ class _SessionState extends State<_Session> {
         });
       },
       copied: _copied,
-      copyGift: widget.wallet.copyGift,
       share: SharePlus.instance.share,
       onCopied: () {
         setState(() => _copied = true);

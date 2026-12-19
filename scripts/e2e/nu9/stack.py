@@ -1,24 +1,21 @@
-"""Own the two modern Ziggura nodes, independent PIR services and private topology socket."""
+"""Own the disposable live `zakurad` PR #3029 node, zero-PIR stream server,
+opt-in Discovery PIR server, and private Unix control socket."""
 
 import json
+import os
 import socketserver
 import subprocess
-import sys
 import tempfile
 import threading
 from contextlib import ExitStack, contextmanager
-from functools import partial
 from pathlib import Path
-
-
-def endpoint(node):
-    return {"port": node.port, "cookie": str(node.path)}
 
 
 class Control(socketserver.StreamRequestHandler):
     def handle(self):
-        action = self.rfile.readline(64).decode("ascii").strip()
-        reply = self.server.stack.call(action)
+        raw = self.rfile.readline(4096).decode("utf-8").strip()
+        req = json.loads(raw) if raw else {"action": "attach"}
+        reply = self.server.stack.call(req)
         self.wfile.write(json.dumps(reply).encode() + b"\n")
 
 
@@ -34,32 +31,31 @@ def stop(process):
 
 
 class Stack:
-    def __init__(self, resources, folder, ziggura, worker):
-        sys.path.insert(0, str(ziggura))
-        from tools.support.node import run, serve
-
+    def __init__(self, resources, folder, zakurad_bin, worker):
         self.resources = resources
-        binary = ziggura / "zig-out/bin/ziggura"
-        self.daemon = partial(serve, binary, network="modern", startup_limit=120)
-        self.left, self.right = folder / "first", folder / "second"
-        for db in (self.left, self.right):
-            run(binary, "init", db, network="modern")
-        self.first = self.slot()
-        self.primary = self.first.enter_context(self.daemon(self.left))
-        self.primary.call("generate", 255)
-        self.second = self.slot()
-        self.peer = self.second.enter_context(self.daemon(self.right, upstream=self.primary.peer))
-        self.wait()
-        self.state = "connected"
+        # Strip any ZAKURA_* env vars so zakurad's figment config loader never
+        # sees caller variables like ZAKURA_DIR.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("ZAKURA")}
         self.process = subprocess.Popen(
-            [worker, "host"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1
+            [str(worker), "host"],
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            bufsize=1,
         )
         resources.callback(stop, self.process)
-        response = self.host("start")
-        if response["activation"] != 256:
-            raise RuntimeError("wrong activation height")
-        self.url = response["url"]
-        self.wait()
+        self.process.stdin.write(
+            json.dumps({"action": "start", "zakurad_bin": str(zakurad_bin)}) + "\n"
+        )
+        self.process.stdin.flush()
+        line = self.process.stdout.readline()
+        if not line:
+            raise RuntimeError("vizor-nu9 host exited during start")
+        info = json.loads(line)
+        self.rpc_url = info["rpcUrl"]
+        self.stream_url = info["streamUrl"]
+        self.genesis = info["genesis"]
         self.socket = folder / "topology.sock"
         server = socketserver.UnixStreamServer(str(self.socket), Control)
         server.stack = self
@@ -69,60 +65,27 @@ class Stack:
         resources.callback(thread.join)
         resources.callback(server.shutdown)
 
-    def slot(self):
-        return self.resources.enter_context(ExitStack())
-
-    def wait(self):
-        target = self.primary.call("getbestblockhash")
-        self.peer.wait_tip(target)
-        if self.peer.call("getblockcount") != self.primary.call("getblockcount"):
-            raise RuntimeError("nodes disagree on height")
-
-    def host(self, action):
-        args = {"action": action, "primary": endpoint(self.primary), "peer": endpoint(self.peer)}
-        self.process.stdin.write(json.dumps(args) + "\n")
-        self.process.stdin.flush()
-        line = self.process.stdout.readline()
-        if not line:
-            raise RuntimeError(f"PIR host exited during {action}")
-        return json.loads(line)
-
-    def call(self, action):
+    def call(self, req):
+        action = req.get("action", "attach")
         result = {}
-        if action == "partition" and self.state == "connected":
-            self.wait()
-            self.second.close()
-            self.second = self.slot()
-            self.peer = self.second.enter_context(self.daemon(self.right))
-            self.wait()
-            self.state = "partitioned"
-        elif action == "winner" and self.state == "partitioned":
-            self.primary, self.peer = self.peer, self.primary
-            self.state = "forked"
-        elif action == "rejoin" and self.state == "forked":
-            self.first.close()
-            self.first = self.slot()
-            self.peer = self.primary
-            self.primary = self.first.enter_context(self.daemon(self.left, upstream=self.peer.peer))
-            self.primary.wait_tip(self.peer.call("getbestblockhash"))
-            self.wait()
-            self.state = "rejoined"
-        elif action in ("stats", "batch", "publish", "rewind", "parity"):
-            result = self.host(action)
-            if action == "parity":
-                self.peer, self.primary = self.primary, self.peer
-        elif action == "agree" and self.state in ("connected", "rejoined"):
-            self.wait()
-            result = {
-                "hash": self.peer.call("getbestblockhash"),
-                "height": self.peer.call("getblockcount"),
-            }
+        if action in ("stats", "publish_discovery"):
+            self.process.stdin.write(json.dumps(req) + "\n")
+            self.process.stdin.flush()
+            line = self.process.stdout.readline()
+            if not line:
+                raise RuntimeError(f"vizor-nu9 host exited during {action}")
+            result = json.loads(line)
         elif action != "attach":
-            raise ValueError(f"unsupported topology change in {self.state}")
-        return {"primary": endpoint(self.primary), "url": self.url, "result": result}
+            raise ValueError(f"unsupported host action: {action}")
+        return {
+            "rpcUrl": self.rpc_url,
+            "streamUrl": self.stream_url,
+            "genesis": self.genesis,
+            "result": result,
+        }
 
 
 @contextmanager
-def live(ziggura, worker):
+def live(zakurad_bin, worker):
     with tempfile.TemporaryDirectory(prefix="vizor-nu9-") as work, ExitStack() as resources:
-        yield Stack(resources, Path(work), ziggura, worker)
+        yield Stack(resources, Path(work), zakurad_bin, worker)

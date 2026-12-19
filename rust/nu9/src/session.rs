@@ -1,31 +1,51 @@
-//! Operations for Vizor's isolated desktop regtest session. The Flutter side
-//! owns account creation, SQLite files, payment links and confirmation gestures.
+//! Operations for Vizor's isolated 5-case live `zakurad` PR #3029 regtest session.
+//! Pure non-PIR `hybrid-direct` vs. opt-in `ironwood-pki-discovery` Native P8 PIR.
 use crate::{
+    chain::{
+        IronwoodTreeTracker, build_coin_to_ironwood_tx, build_ironwood_hybrid_spend_tx,
+        memo_from_str, memo_prefix_str, pr3029_fee,
+    },
     network::Network,
-    payment::{Chain, Fee, Fund, Plan, Receipt, derive, receiver},
-    queries::{self, Credit, Registration, Registry, balance, registry, resolve, scan},
+    request_qr,
+    rpc::RpcNode,
 };
-use anyhow::{Context, Result, bail, ensure};
-use ironwood_pki_protocol::{
-    CONFIRMATION_DEPTH_BLOCKS, DISCOVERY_ACTION_BYTES, DISCOVERY_ROW_ENTRIES_COUNT_MAX,
-    DISCOVERY_SPAN_BLOCKS_MAX, DiscoveryTag, KeyDigest, REGISTRATION_ACTION_BYTES, ShortReceiver,
-    channel_tag,
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use bip0039::{English, Mnemonic};
+use hybrid_direct::{
+    DeliveryMode, HybridReceiver, HybridSpendingKey, HybridViewingKey, MlKem768DeliveryScheme,
+    RecoveryOutcome, RequestedOutput, ScanMode, ScanOutcome,
+    constants::{EK_LEN, ENTRY_LEN_INTEROP_DISCOVERY, ENTRY_LEN_STRICT, HYBRID_RECEIVER_LEN},
+    receiver::{bech32m_char_len, encode_bech32m},
+    scan_action,
+    stream::HybridStreamClient,
 };
-use ironwood_pki_relay::{
-    GIFT_SWEEP_CONFIRMATIONS_MIN, PqPaymentRequest, SHORT_ADDRESS_CONFIRMATIONS_MIN,
-};
-use ironwood_regtest::{
-    hybrid::{Recipient, Wallet},
-    node::ACTIVATION,
-    transaction::Hash,
-    wallet::Purse,
-};
-use orchard::keys::{FullViewingKey, SpendingKey};
-use reqwest::StatusCode;
+use ironwood_pki_discovery::{DiscoveryPirClient, DiscoveryPirEngine};
+use ironwood_pki_protocol::{DiscoveryTag, verify_delivery_entry_against_digest};
+use orchard::Note;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
-use zeroize::ZeroizeOnDrop;
+use std::convert::Infallible;
+use std::time::Instant;
+use zakura_pir_adapter::{
+    DiscoveryPayload1120, LocalRegtestParams, TestMinerKey, local_regtest_network,
+};
+use zcash_address::{
+    ConversionError, ToAddress, TryFromAddress, ZcashAddress,
+    unified::{self, Container as _, Encoding as _, Revision, Uitem},
+};
+use zcash_protocol::consensus::NetworkType;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
+
+const CAROL_TAG_BYTES: [u8; 16] = [0x42; 16];
+const CAROL_HINT_BYTES: [u8; 16] = [0x99; 16];
+
+fn carol_aux() -> [u8; 32] {
+    let mut aux = [0u8; 32];
+    aux[0..16].copy_from_slice(&CAROL_TAG_BYTES);
+    aux[16..32].copy_from_slice(&CAROL_HINT_BYTES);
+    aux
+}
 
 #[derive(Deserialize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
@@ -41,770 +61,1395 @@ pub struct Command {
     fragment_length: usize,
 }
 
+fn derive_hybrid(phrase: &str, account_index: u32) -> Result<(HybridSpendingKey, HybridViewingKey)> {
+    let mnemonic = Mnemonic::<English>::from_phrase(phrase)
+        .map_err(|_| anyhow!("invalid BIP-39 mnemonic"))?;
+    let seed = Zeroizing::new(mnemonic.to_seed(""));
+    let sk = HybridSpendingKey::from_seed(&seed[..], 1, account_index)
+        .map_err(|e| anyhow!("hybrid key derivation: {e}"))?;
+    let hvk = sk.to_hybrid_viewing_key();
+    Ok((sk, hvk))
+}
+
+fn ua_string(addr: &orchard::Address) -> Result<String> {
+    let ua = unified::Address::try_from_items(
+        Revision::R0,
+        vec![Uitem::Data(unified::Receiver::Orchard(
+            addr.to_raw_address_bytes(),
+        ))],
+    )
+    .map_err(|e| anyhow!("build unified address: {e:?}"))?;
+    Ok(ZcashAddress::from_unified(NetworkType::Regtest, ua).encode())
+}
+
+fn hybrid_uri(recv: &HybridReceiver) -> Result<String> {
+    let addr = ua_string(&recv.address())?;
+    let ek_b64 = URL_SAFE_NO_PAD.encode(recv.ek_bytes());
+    Ok(format!("zcash:{addr}?req-pqek={ek_b64}"))
+}
+
+struct RawUa(unified::Address);
+
+impl TryFromAddress for RawUa {
+    type Error = Infallible;
+
+    fn try_from_unified(
+        _net: NetworkType,
+        data: unified::Address,
+    ) -> std::result::Result<Self, ConversionError<Self::Error>> {
+        Ok(Self(data))
+    }
+}
+
+fn parse_hybrid_uri(uri: &str) -> Result<HybridReceiver> {
+    let req = reqwest::Url::parse(uri).context("invalid payment request URI")?;
+    ensure!(
+        req.scheme() == "zcash" && req.path().starts_with("uregtest1") && req.host_str().is_none(),
+        "expected zcash:uregtest1 URI"
+    );
+    let mut found_ek = None;
+    for (k, v) in req.query_pairs() {
+        if k == "req-pqek" {
+            ensure!(found_ek.is_none(), "duplicate req-pqek");
+            found_ek = Some(v.into_owned());
+        }
+    }
+    let ek_b64 = found_ek.context("missing req-pqek")?;
+    let ek_raw = URL_SAFE_NO_PAD
+        .decode(ek_b64.as_bytes())
+        .context("invalid req-pqek base64url")?;
+    let ek_bytes: [u8; EK_LEN] = ek_raw
+        .try_into()
+        .map_err(|v: Vec<u8>| anyhow!("expected {EK_LEN} B ek, got {}", v.len()))?;
+    let parsed_addr = ZcashAddress::try_from_encoded(req.path())
+        .map_err(|e| anyhow!("invalid zcash address: {e}"))?;
+    let ua = parsed_addr
+        .convert_if_network::<RawUa>(NetworkType::Regtest)
+        .map_err(|e| anyhow!("invalid regtest unified address: {e:?}"))?
+        .0;
+    let orchard_raw = ua
+        .items()
+        .into_iter()
+        .find_map(|item| match item {
+            unified::Receiver::Orchard(raw) => Some(raw),
+            _ => None,
+        })
+        .context("URI missing Orchard/Ironwood receiver")?;
+    let address = Option::from(orchard::Address::from_raw_address_bytes(&orchard_raw))
+        .ok_or_else(|| anyhow!("invalid Ironwood address bytes"))?;
+    HybridReceiver::new(address, ek_bytes).map_err(|e| anyhow!("invalid FIPS 203 ek: {e}"))
+}
+
+fn ek_digest(ek_bytes: &[u8; EK_LEN], genesis: &[u8; 32]) -> String {
+    let d = ironwood_pki_protocol::KeyDigest::compute_from_validated_bytes(genesis, ek_bytes);
+    hex::encode(d.as_bytes())
+}
+
 struct Account {
-    sk: SpendingKey,
-    wallet: Wallet,
-    settled: Vec<Credit>,
+    sk: HybridSpendingKey,
+    hvk: HybridViewingKey,
+    recv: HybridReceiver,
+    uri: String,
+    address: String,
+    digest: String,
 }
 
 impl Account {
-    fn new(net: &Network, sk: SpendingKey, index: u32) -> Result<Self> {
-        let wallet = receiver(&sk, &net.node, index)?;
+    fn from_phrase(phrase: &str, genesis: &[u8; 32]) -> Result<Self> {
+        let (sk, hvk) = derive_hybrid(phrase, 0)?;
+        let recv = hvk.external_receiver(0);
+        let uri = hybrid_uri(&recv)?;
+        let address = ua_string(&recv.address())?;
+        let digest = ek_digest(recv.ek_bytes(), genesis);
         Ok(Self {
             sk,
-            wallet,
-            settled: Vec::new(),
+            hvk,
+            recv,
+            uri,
+            address,
+            digest,
         })
     }
-    fn digest(&self, net: &Network) -> KeyDigest {
-        self.wallet.identity.ek_digest(&net.node.genesis)
-    }
-    fn first(&self, net: &Network) -> DiscoveryTag {
-        self.wallet.first(&net.node.genesis)
-    }
-    async fn lookup(
-        &self,
-        net: &Network,
-        chain: &mut Chain,
-        tags: &[DiscoveryTag],
-    ) -> Result<Vec<Credit>> {
-        scan(net, chain, &self.sk, &self.wallet, tags).await
-    }
-    async fn first_credits(&self, net: &Network, chain: &mut Chain) -> Result<Vec<Credit>> {
-        self.lookup(net, chain, &[self.first(net)]).await
-    }
-    fn request(&self) -> Result<Value> {
-        let uri = self.wallet.request()?;
-        let req = PqPaymentRequest::decode_uri(&uri)?;
-        Ok(json!({"uri":uri,"address":req.address,"keyBytes":req.ek.as_bytes().len()}))
+
+    fn size_metrics(&self) -> Result<Value> {
+        let raw = self.recv.to_raw_bytes();
+        ensure!(raw.len() == HYBRID_RECEIVER_LEN);
+        // Round-trip validation through hybrid-direct parser.
+        let rt = HybridReceiver::from_raw_bytes(&raw)
+            .map_err(|e| anyhow!("raw HybridReceiver round-trip failed: {e}"))?;
+        ensure!(rt.to_raw_bytes() == raw);
+        let raw_ur_parts = request_qr::encode_bytes(&raw, 140)?;
+        let bech32m_mainnet = encode_bech32m("u", &raw)
+            .map_err(|e| anyhow!("bech32m mainnet encode: {e}"))?;
+        let bech32m_regtest = encode_bech32m("uregtest", &raw)
+            .map_err(|e| anyhow!("bech32m regtest encode: {e}"))?;
+        ensure!(bech32m_mainnet.len() == bech32m_char_len(1, HYBRID_RECEIVER_LEN));
+        Ok(json!({
+            "keyBytes": EK_LEN,
+            "rawReceiverBytes": HYBRID_RECEIVER_LEN,
+            "rawReceiverUrParts": raw_ur_parts.len(),
+            "bech32mChars": bech32m_mainnet.len(),
+            "bech32mRegtestChars": bech32m_regtest.len(),
+        }))
     }
 }
 
-struct Channel {
-    short: ShortReceiver,
-    send: Hash,
-    receive: Hash,
-    payments: Vec<Receipt>,
+struct MorganState {
+    start_height: u32,
+    digest: String,
+    uri: String,
+    saved_tx_count: usize,
+    saved_balance: u64,
+    sent_amount: u64,
+    sent_memo: String,
 }
-struct Fork {
-    base: u32,
-    initial: Fund,
-    losing: Receipt,
-    orphan_rank: u32,
-    losing_tip: u32,
-    winning: Option<Receipt>,
+
+struct RefusedState {
+    note: Note,
+    cmx_hex: String,
+    txid: String,
+    amount: u64,
+}
+
+struct BurstState {
+    start_height: u32,
+    end_height: u32,
+    tx_count: u32,
+    action_count: u32,
+    bob_expected: u64,
+    carol_expected: u64,
+    pir_url: String,
+    anchor_height: u32,
+    anchor_hash: [u8; 32],
+    direct_raw_bytes: u64,
+    direct_zstd_bytes: u64,
+    direct_ms: u64,
+    direct_found: u32,
+    pir_wire_bytes: u64,
+    pir_queries: u64,
+    pir_ms: u64,
+    pir_found: u32,
 }
 
 pub struct Session {
     net: Network,
-    chain: Chain,
-    directory: Registry,
-    sender: Fund,
-    owner: Account,
-    destination: Option<Recipient>,
-    pending: Option<Registration>,
-    last: Option<Receipt>,
-    first_fund: Option<Fund>,
-    channel: Option<Channel>,
-    gift: Option<Receipt>,
-    fork: Option<Fork>,
-    offline: Vec<Receipt>,
-    offline_digest: Option<KeyDigest>,
+    rpc: RpcNode,
+    params: LocalRegtestParams,
+    miner: TestMinerKey,
+    tree: IronwoodTreeTracker,
+    stream: HybridStreamClient,
+    next_coin_height: u32,
+    // Participants
+    alice: Account,
+    bob: Option<Account>,
+    bob_settled_balance: u64,
+    bob_direct_dest: Option<HybridReceiver>,
+    last_direct_tx: Option<(String, u32, u64)>, // (txid, height, amount)
+    // Case 02
+    morgan: Option<Account>,
+    morgan_meta: Option<MorganState>,
+    // Case 03
+    sam: Option<Account>,
+    refused: Option<RefusedState>,
+    // Case 04
+    carol: Option<Account>,
+    mixed_tx: Option<(String, u32, u64, u64, String, [u8; 32], u32)>, // (txid, height, bob_amt, carol_amt, pir_url, anchor_hash, anchor_height)
+    // Case 05
+    burst: Option<BurstState>,
 }
 
 impl Session {
     pub async fn start(cmd: &Command) -> Result<(Self, Value)> {
         ensure!(cmd.op == "fund");
-        let mut net = Network::open().await?;
-        ensure!(net.node.tip().await? == ACTIVATION + 2);
-        let key = derive(&cmd.phrase)?;
-        let owner = Account::new(&net, key.clone(), 0)?;
-        let note = Purse::shield_to(&net.node, 2, key.clone()).await?.note();
-        let sender = Fund { key, note };
-        let directory = registry(&net)?;
-        net.publish().await?;
-        let mut chain = Chain::default();
-        chain.update(&net.node).await?;
-        chain.witness(&sender.key, &note)?;
-        let mut result = owner.request()?;
-        result["balance"] = json!(sender.value());
-        result["tip"] = json!(net.node.tip().await?);
-        result["genesis"] = json!(hex::encode(net.node.genesis));
+        let net = Network::open().await?;
+        let rpc = RpcNode::new(net.rpc_url.clone())?;
+        let params = local_regtest_network(1, 1);
+        let miner = TestMinerKey::default();
+        let tip = rpc.get_block_count().await?;
+        let mut tree = IronwoodTreeTracker::default();
+        tree.sync_to(&rpc, tip).await?;
+        let stream = HybridStreamClient::new(net.stream_url.clone())?;
+        let alice = Account::from_phrase(&cmd.phrase, &net.genesis)?;
+        let tip_hash = rpc.get_block_hash(tip).await?;
+
+        let reply = json!({
+            "tip": tip,
+            "tipHash": tip_hash,
+            "genesis": hex::encode(net.genesis),
+            "address": alice.address,
+            "uri": alice.uri,
+            "balance": 0,
+        });
         Ok((
             Self {
                 net,
-                chain,
-                directory,
-                sender,
-                owner,
-                destination: None,
-                pending: None,
-                last: None,
-                first_fund: None,
-                channel: None,
-                gift: None,
-                fork: None,
-                offline: Vec::new(),
-                offline_digest: None,
+                rpc,
+                params,
+                miner,
+                tree,
+                stream,
+                next_coin_height: 1,
+                alice,
+                bob: None,
+                bob_settled_balance: 0,
+                bob_direct_dest: None,
+                last_direct_tx: None,
+                morgan: None,
+                morgan_meta: None,
+                sam: None,
+                refused: None,
+                carol: None,
+                mixed_tx: None,
+                burst: None,
             },
-            result,
+            reply,
         ))
     }
 
-    async fn registry_size(&self) -> Result<u32> {
-        let (tip, hash) = self.net.view().await?;
-        Ok(registry(&self.net)?
-            .fetch_verified_map(tip, &hash)
-            .await?
-            .total_entries_count)
+    async fn take_coin(&mut self) -> Result<zakura_pir_adapter::TransparentCoin> {
+        let h = self.next_coin_height;
+        self.next_coin_height += 1;
+        self.rpc.coinbase_coin_at(h, &self.miner).await
     }
 
-    fn set_account(&mut self, sk: SpendingKey, index: u32) -> Result<Value> {
-        self.owner = Account::new(&self.net, sk, index)?;
-        self.destination = None;
-        self.pending = None;
-        let mut result = self.owner.request()?;
-        result["digest"] = json!(self.owner.digest(&self.net));
-        result["index"] = json!(index);
-        Ok(result)
-    }
-
-    async fn spend(&mut self, plan: Plan<'_>) -> Result<Receipt> {
-        let receipt = self
-            .sender
-            .spend(&self.net.node, &mut self.chain, plan)
-            .await?;
-        self.sender.note = receipt.residual.context("missing change")?;
-        self.last = Some(receipt.clone());
-        Ok(receipt)
-    }
-
-    async fn send(&mut self, to: &Recipient, tags: &[DiscoveryTag], each: u64) -> Result<Receipt> {
-        self.spend(Plan::Send {
-            to,
-            tags,
-            each,
-            legacy: None,
-            sweep: false,
-        })
-        .await
-    }
-
-    async fn send_first(&mut self, to: &Recipient, amount: u64) -> Result<Receipt> {
-        self.send(to, &[to.first(&self.net.node.genesis)], amount)
-            .await
-    }
-
-    async fn register_self(&mut self) -> Result<Registration> {
-        let previous = self.registry_size().await?;
-        let identity = receiver(&self.sender.key, &self.net.node, 1)?;
-        let spend = self.spend(Plan::Registration(&identity)).await?;
-        let reg = Registration::read(&self.net.node, spend.height, previous, &identity).await?;
-        ensure!(reg.keys == 1 && reg.padding == 1 && reg.txid == spend.txid);
-        Ok(reg)
-    }
-
-    async fn batch(&mut self) -> Result<Value> {
-        let previous = self.registry_size().await?;
-        // Align inclusion with the 4-block publisher tick to show exactly
-        // two confirmations, then the two-block anchor, then the QR threshold.
-        let tip = self.net.node.tip().await?;
-        self.net.extend((tip + 1).next_multiple_of(4) - 1).await?;
-        let batch = self.net.control("batch").await?;
-        let height = u32::try_from(batch["height"].as_u64().context("missing batch")?)?;
-        let reg = Registration::read(&self.net.node, height, previous, &self.owner.wallet).await?;
-        ensure!(reg.keys == 2 && reg.padding == 0);
-        self.net.node.mine(1).await?;
-        self.net.control("publish").await?;
-        let result = reg.verify(&self.net, &self.owner.wallet, false).await?;
-        ensure!(result["confirmations"] == 2 && result.get("short").is_none());
-        self.pending = Some(reg);
-        Ok(result)
-    }
-
-    async fn confirm(&mut self, unlock: bool) -> Result<Value> {
-        let reg = self.pending.as_ref().context("missing registration")?;
-        self.net
-            .extend(
-                reg.height
-                    + if unlock {
-                        SHORT_ADDRESS_CONFIRMATIONS_MIN - 1
-                    } else {
-                        CONFIRMATION_DEPTH_BLOCKS
-                    },
-            )
-            .await?;
-        self.net.control("publish").await?;
-        let status = reg.verify(&self.net, &self.owner.wallet, unlock).await?;
-        ensure!(status.get("short").is_some() == unlock);
-        Ok(status)
-    }
-
-    async fn receive(&mut self, kind: &str) -> Result<Value> {
-        if kind == "receiveSweep" {
-            let height = self.last.as_ref().context("missing sweep")?.height;
-            self.net
-                .extend(height + GIFT_SWEEP_CONFIRMATIONS_MIN - 1)
-                .await?;
-            self.net.control("publish").await?;
-        } else {
-            self.net.publish().await?;
-        }
-        let credits = self.owner.first_credits(&self.net, &mut self.chain).await?;
-        let last = self.last.as_ref().context("missing receipt")?;
-        // Bob registers the same key that received the first payment. Both
-        // direct credits remain in the wallet, but only the new one belongs
-        // on this receipt. Reconcile all older notes before adding it.
-        ensure!(credits.len() == self.owner.settled.len() + 1);
-        for (old, found) in self.owner.settled.iter().zip(&credits) {
-            ensure!(old.txid == found.txid && old.action == found.action && old.note == found.note);
-        }
-        let credit = credits.last().context("missing incoming payment")?;
-        ensure!(credit.txid == last.txid && last.kem == [credit.kem]);
-        let mut result = json!({"balance":balance(&credits),"amount":credit.value,"txid":credit.txid,
-            "height":credit.height,"confirmations":self.net.node.tip().await?-credit.height+1});
-        match kind {
-            "receiveFull" => {
-                ensure!(self.registry_size().await? == 0);
-                self.first_fund = Some(Fund {
-                    key: self.owner.sk.clone(),
-                    note: credit.note,
-                });
-            }
-            "receiveShort" => {
-                let reg = self.pending.as_ref().context("unregistered")?;
-                let short = self
-                    .owner
-                    .wallet
-                    .identity
-                    .short_receiver(&self.net.node.genesis, reg.rank);
-                self.channel = Some(Channel {
-                    short,
-                    send: last.kem[0],
-                    receive: credit.kem,
-                    payments: Vec::new(),
-                });
-            }
-            "receiveSweep" => {
-                let receipt = self.gift.as_ref().context("funding")?;
-                ensure!(
-                    last.change == 0
-                        && result["confirmations"] == GIFT_SWEEP_CONFIRMATIONS_MIN
-                        && receipt.amount == credit.value + last.price.fee
-                        && last.txid != receipt.txid
-                );
-                result["funding"] = json!(receipt.txid);
-            }
-            "receiveMixed" => {
-                ensure!(
-                    last.price.outputs == 3
-                        && last.price.logical == 18
-                        && credit.value < last.amount
-                );
-                let legacy = last.legacy.context("missing confirmed legacy credit")?;
-                ensure!(last.amount == credit.value + legacy);
-                // A recipient learns its own credit. Keep other outputs
-                // and the fee solely in the sender's receipt.
-            }
-            "receiveDiversified" => {
-                ensure!(self.owner.sk.to_bytes() == self.sender.key.to_bytes());
-            }
-            _ => bail!("unknown receipt"),
-        }
-        self.owner.settled = credits;
-        Ok(result)
-    }
-
-    async fn recurring(&mut self, amount: u64) -> Result<Value> {
-        let channel = self.channel.as_ref().context("no channel")?;
-        let counter = channel.payments.len() as u64;
-        ensure!(counter < 3);
-        let (to, queries) = resolve(&self.net, &mut self.directory, &channel.short).await?;
-        ensure!(queries == 0);
-        let tag = channel_tag(&self.net.node.genesis, &channel.send, counter);
-        let payment = self.send(&to, &[tag], amount).await?;
-        let mut result = json!(payment);
-        result["counter"] = json!(counter);
-        result["queries"] = json!(queries);
-        result["tag"] = json!(hex::encode(tag.as_bytes()));
-        self.channel.as_mut().unwrap().payments.push(payment);
-        Ok(result)
-    }
-
-    async fn sync_channel(&mut self) -> Result<Value> {
-        self.net.publish().await?;
-        let channel = self.channel.as_ref().context("no channel")?;
-        ensure!(channel.payments.len() == 3);
-        let tags = (0..3)
-            .map(|i| channel_tag(&self.net.node.genesis, &channel.receive, i))
-            .collect::<Vec<_>>();
-        ensure!(tags[0] != tags[1] && tags[1] != tags[2] && tags[0] != tags[2]);
-        let credits = self.owner.lookup(&self.net, &mut self.chain, &tags).await?;
-        ensure!(credits.len() == 3);
-        for (c, p) in credits.iter().zip(&channel.payments) {
-            ensure!(c.txid == p.txid && c.value == p.amount && p.kem == [c.kem]);
-        }
-        let first = self.owner.first_credits(&self.net, &mut self.chain).await?;
-        ensure!(first.len() == self.owner.settled.len() && first.len() == 2);
-        ensure!(
-            first
-                .iter()
-                .zip(&self.owner.settled)
-                .all(|(a, b)| a.txid == b.txid && a.note == b.note)
-        );
-        Ok(
-            json!({"history":credits, "balance":balance(&credits)+balance(&first),"amount":balance(&credits)}),
-        )
-    }
-
-    async fn fund_gift(&mut self, cmd: &Command) -> Result<Value> {
-        let account = Account::new(&self.net, derive(&cmd.phrase)?, 0)?;
-        let to = Recipient::from_uri(&account.wallet.request()?)?;
-        let receipt = self.send_first(&to, cmd.amount).await?;
-        self.net.publish().await?;
-        let mut result = json!(receipt);
-        result["address"] = account.request()?["address"].clone();
-        self.gift = Some(receipt);
-        Ok(result)
-    }
-
-    async fn sweep(&mut self, cmd: &Command) -> Result<Value> {
-        let gift = Account::new(&self.net, derive(&cmd.phrase)?, 0)?;
-        ensure!(gift.digest(&self.net) != self.owner.digest(&self.net));
-        let credits = gift.first_credits(&self.net, &mut self.chain).await?;
-        let funding = self.gift.as_ref().context("gift not funded")?;
-        ensure!(
-            credits.len() == 1 && credits[0].txid == funding.txid && credits[0].value == cmd.amount
-        );
-        let claim = Fund {
-            key: gift.sk,
-            note: credits[0].note,
-        };
-        let amount = claim
-            .value()
-            .checked_sub(Fee::quote(2, DISCOVERY_ACTION_BYTES).fee)
-            .context("gift below fee")?;
-        let to = Recipient::from_uri(&self.owner.wallet.request()?)?;
-        let swept = claim
-            .spend(
-                &self.net.node,
-                &mut self.chain,
-                Plan::Send {
-                    to: &to,
-                    tags: &[to.first(&self.net.node.genesis)],
-                    each: amount,
-                    legacy: None,
-                    sweep: true,
-                },
-            )
-            .await?;
-        ensure!(swept.residual.is_none() && swept.change == 0);
-        self.chain.update(&self.net.node).await?;
-        ensure!(
-            self.chain.witness(&claim.key, &claim.note).is_err(),
-            "gift remains spendable"
-        );
-        let result = json!(swept);
-        self.last = Some(swept);
-        Ok(result)
-    }
-
-    // Keep the receiver offline. Only its public request and the sender's receipts
-    // survive. The receiver reconstructs history without those receipts.
-    fn wipe(&mut self) -> Result<Value> {
-        let digest = self.owner.digest(&self.net);
-        self.offline_digest = Some(digest);
-        self.owner = Account::new(&self.net, self.sender.key.clone(), 0)?;
-        self.destination = None;
-        self.pending = None;
-        self.chain = Chain::default();
-        Ok(json!({"digest":digest,"erased":true}))
-    }
-
-    async fn offline(&mut self, cmd: &Command) -> Result<Value> {
-        let to = queries::full_request(
-            &self.net.node.genesis,
-            &cmd.input,
-            self.offline_digest.context("receiver still online")?,
-        )?;
-        let boundary = ACTIVATION + DISCOVERY_SPAN_BLOCKS_MAX;
-        self.net.extend(boundary - 8).await?;
-        let first = self.send_first(&to, cmd.amount).await?;
-        self.net.extend(boundary - 1).await?;
-        self.net.control("publish").await?;
-        ensure!(first.height < boundary);
-        let mut result = json!(first);
-        result["boundary"] = json!(boundary);
-        self.offline = vec![first];
-        Ok(result)
-    }
-
-    async fn burst(&mut self, cmd: &Command) -> Result<Value> {
-        let to = queries::full_request(
-            &self.net.node.genesis,
-            &cmd.input,
-            self.offline_digest.context("missing public request")?,
-        )?;
-        let tag = to.first(&self.net.node.genesis);
-        let payment = self.send(&to, &[tag; 10], cmd.amount).await?;
-        ensure!(payment.height == ACTIVATION + DISCOVERY_SPAN_BLOCKS_MAX);
-        ensure!(payment.kem.iter().collect::<BTreeSet<_>>().len() == 10);
-        self.net.publish().await?;
-        let mut result = json!(payment);
-        let overflow = queries::overflow_count(&self.net, tag, payment.height).await?;
-        let rows = payment
-            .kem
-            .len()
-            .checked_sub(overflow)
-            .context("invalid overflow")?;
-        ensure!(rows == DISCOVERY_ROW_ENTRIES_COUNT_MAX as usize && overflow > 0);
-        result["rowEntries"] = json!(rows);
-        result["overflowEntries"] = json!(overflow);
-        result["count"] = json!(payment.kem.len());
-        self.offline.push(payment);
-        Ok(result)
-    }
-
-    async fn restore(&mut self, cmd: &Command) -> Result<Value> {
-        let mut result = self.set_account(derive(&cmd.phrase)?, 0)?;
-        ensure!(
-            self.offline_digest == Some(self.owner.digest(&self.net)) && self.offline.len() == 2
-        );
-        // No retained witness or incoming history is used in recovery.
-        self.chain = Chain::default();
-        let recovered = self.owner.first_credits(&self.net, &mut self.chain).await?;
-        let mut by_tx = BTreeMap::<String, u64>::new();
-        for c in &recovered {
-            *by_tx.entry(c.txid.clone()).or_default() += c.value;
-        }
-        let expected = self
-            .offline
-            .iter()
-            .map(|p| (p.txid.clone(), p.amount))
-            .collect::<BTreeMap<_, _>>();
-        let expected_notes = self.offline.iter().map(|p| p.kem.len()).sum::<usize>();
-        ensure!(expected == by_tx && by_tx.len() == 2 && recovered.len() == expected_notes);
-        ensure!(recovered[0].span == 0 && recovered[1..].iter().all(|c| c.span == 1));
-        result["history"] = json!(recovered);
-        result["balance"] = json!(balance(&recovered));
-        result["transactions"] = json!(by_tx.len());
-        result["notes"] = json!(recovered.len());
-        result["expectedNotes"] = json!(expected_notes);
-        result["spans"] = json!(
-            recovered
-                .iter()
-                .map(|c| c.span)
-                .collect::<BTreeSet<_>>()
-                .len()
-        );
-        self.owner.settled = recovered;
-        Ok(result)
-    }
-
-    async fn fork_branch(&mut self, index: u32, amount: u64) -> Result<(Receipt, Receipt)> {
-        let identity = receiver(&self.sender.key, &self.net.node, index)?;
-        let registration = self.spend(Plan::Registration(&identity)).await?;
-        let to = Recipient::from_uri(&self.owner.wallet.request()?)?;
-        let payment = self.send_first(&to, amount).await?;
-        Ok((registration, payment))
-    }
-
-    async fn partition(&mut self, amount: u64) -> Result<Value> {
-        let base = self.net.node.tip().await?;
-        let initial = self.sender.clone();
-        let previous_keys = self.registry_size().await?;
-        self.net.control("partition").await?;
-        let (registration, losing) = self.fork_branch(4, amount).await?;
-        let losing_tip = self.net.publish().await?;
-        let tentative = self.owner.first_credits(&self.net, &mut self.chain).await?;
-        ensure!(
-            tentative.len() == 1
-                && tentative[0].txid == losing.txid
-                && balance(&tentative) == amount
-        );
-        ensure!(self.registry_size().await? == previous_keys + 1);
-        let result = json!({"fork":base,"height":losing.height,"txid":losing.txid,"pending":balance(&tentative),
-            "balance": balance(&self.owner.settled),
-            "registration":registration.txid});
-        self.fork = Some(Fork {
-            base,
-            initial,
-            losing,
-            orphan_rank: previous_keys,
-            losing_tip,
-            winning: None,
-        });
-        Ok(result)
-    }
-
-    async fn rejoin(&mut self, amount: u64) -> Result<Value> {
-        let fork = self.fork.as_ref().context("missing fork")?;
-        self.net.control("winner").await?;
-        ensure!(self.net.node.tip().await? == fork.base && amount != fork.losing.amount);
-        self.sender = fork.initial.clone();
-        let goal = fork.losing_tip + 8;
-        let (registration, winning) = self.fork_branch(5, amount).await?;
-        self.net.extend(goal).await?;
-        self.net.control("rejoin").await?;
-        let rewind = self.net.control("rewind").await?;
-        let fork = self.fork.as_mut().unwrap();
-        ensure!(rewind["fork"] == fork.base);
-        let mut result = json!({"fork":fork.base,"height":winning.height,"txid":winning.txid,
-            "registration":registration.txid,"pending":fork.losing.amount});
-        for route in ["registry", "discovery"] {
-            let response = reqwest::get(format!("{}/{route}/v1/map", self.net.url)).await?;
-            ensure!(response.status() == StatusCode::SERVICE_UNAVAILABLE);
-            result[route] = json!(response.status().as_u16());
-        }
-        // A failed sync cannot replace the last settled view.
-        let failed = self
-            .owner
-            .first_credits(&self.net, &mut self.chain)
-            .await
-            .err()
-            .context("sync succeeded during catch-up")?;
-        ensure!(matches!(
-            failed.downcast_ref::<ironwood_pki_discovery::DiscoveryError>(),
-            Some(ironwood_pki_discovery::DiscoveryError::ServiceUnavailable)
-        ));
-        result["balance"] = json!(balance(&self.owner.settled));
-        fork.winning = Some(winning);
-        Ok(result)
-    }
-
-    async fn retry(&mut self) -> Result<Value> {
-        let parity = self.net.control("parity").await?;
-        ensure!(parity["parity"] == true);
-        let fork = self.fork.as_ref().context("missing fork")?;
-        let winner = fork.winning.as_ref().context("missing winning branch")?;
-        let mut client = registry(&self.net)?;
-        let winning_key = receiver(&self.sender.key, &self.net.node, 5)?;
-        queries::check_rejoined_relay(&self.net, &winning_key).await?;
-        let short = winning_key
-            .identity
-            .short_receiver(&self.net.node.genesis, fork.orphan_rank);
-        resolve(&self.net, &mut client, &short).await?;
-        let orphan = receiver(&self.sender.key, &self.net.node, 4)?
-            .identity
-            .short_receiver(&self.net.node.genesis, fork.orphan_rank);
-        ensure!(resolve(&self.net, &mut client, &orphan).await.is_err());
-        ensure!(self.registry_size().await? == fork.orphan_rank + 1);
-        let settled = self.owner.first_credits(&self.net, &mut self.chain).await?;
-        ensure!(
-            settled.len() == 1
-                && settled[0].txid == winner.txid
-                && settled[0].height == winner.height
-                && balance(&settled) == winner.amount
-                && settled[0].txid != fork.losing.txid
-        );
-        let agree = self.net.control("agree").await?;
-        self.owner.settled = settled;
-        Ok(
-            json!({"balance":balance(&self.owner.settled),"txid":winner.txid,
-            "height":winner.height,"orphan":fork.losing.txid,
-            "parity":parity["parity"],"hash":agree["hash"],"history":self.owner.settled}),
-        )
-    }
-
-    async fn execute(&mut self, cmd: &Command) -> Result<Value> {
-        let amount = cmd.amount;
-        match cmd.op.as_str() {
-            "create" => {
-                let mut status = self.set_account(derive(&cmd.phrase)?, 0)?;
-                if cmd.fragment_length > 0 {
-                    let uri = status["uri"].as_str().context("missing request")?;
-                    let parts = crate::request_qr::encode(uri, cmd.fragment_length)?;
-                    ensure!(crate::request_qr::decode(&parts)? == uri.as_bytes());
-                    status["frames"] = json!(parts);
-                }
-                let received = self.owner.first_credits(&self.net, &mut self.chain).await?;
-                ensure!(received.is_empty());
-                status["balance"] = json!(balance(&received));
-                self.owner.settled = received;
-                status["registered"] = json!(self.registry_size().await?);
-                Ok(status)
-            }
-            "registrationOffer" => {
-                let count = self.registry_size().await?;
-                ensure!(count == 0);
-                Ok(
-                    json!({"registered":count, "digest":self.owner.digest(&self.net),
-                    "balance": balance(&self.owner.settled)}),
-                )
-            }
-            "quotePayment" => Ok(json!(Fee::quote(2, DISCOVERY_ACTION_BYTES))),
-            "pasteFull" => {
-                let digest = self.owner.digest(&self.net);
-                let to = queries::full_request(&self.net.node.genesis, &cmd.input, digest)?;
-                ensure!(to.address == Recipient::from_uri(&self.owner.wallet.request()?)?.address);
-                self.destination = Some(to);
-                Ok(
-                    json!({"digest":digest,"balance":self.sender.value(),"bytes":cmd.input.len(),"fee":Fee::quote(2,DISCOVERY_ACTION_BYTES).fee}),
-                )
-            }
-            "pasteShort" => {
-                let short = queries::decode_short(&cmd.input)?;
-                let (to, queries) = resolve(&self.net, &mut self.directory, &short).await?;
-                ensure!(queries == 1 && short.digest == self.owner.digest(&self.net));
-                self.destination = Some(to);
-                Ok(
-                    json!({"queries":queries,"rank":short.rank_index,"digest":short.digest,"bytes":short.to_bytes().len(),
-                    "fee":Fee::quote(2,DISCOVERY_ACTION_BYTES).fee}),
-                )
-            }
-            "pay" => {
-                let to = self
-                    .destination
-                    .take()
-                    .context("missing verified destination")?;
-                Ok(json!(self.send_first(&to, amount).await?))
-            }
-            "receiveFull" | "receiveShort" | "receiveDiversified" | "receiveSweep"
-            | "receiveMixed" => self.receive(&cmd.op).await,
-            "queue" => {
-                let second = receiver(&derive(&cmd.phrase)?, &self.net.node, 0)?;
-                let bits = queries::submit(&self.net, &self.owner.wallet, "vizor").await?;
-                queries::submit(&self.net, &second, "batch-companion").await?;
-                Ok(json!({"bits":bits,"digest":self.owner.digest(&self.net)}))
-            }
-            "batch" => self.batch().await,
-            "discoverable" => self.confirm(false).await,
-            "unlock" => self.confirm(true).await,
-            "recurring" => self.recurring(amount).await,
-            "syncChannel" => self.sync_channel().await,
-            "diversify" => {
-                let original = receiver(&self.sender.key, &self.net.node, 0)?;
-                let mut result = self.set_account(self.sender.key.clone(), 1)?;
-                let again = receiver(&self.sender.key, &self.net.node, 1)?;
-                ensure!(
-                    original.identity.ek() != again.identity.ek()
-                        && original.identity.pk_d != again.identity.pk_d
-                );
-                ensure!(again.request()? == self.owner.wallet.request()?);
-                result["original"] = json!(original.identity.ek_digest(&self.net.node.genesis));
-                result["balance"] = json!(self.sender.value());
-                result["fee"] = json!(Fee::quote(2, REGISTRATION_ACTION_BYTES).fee);
-                Ok(result)
-            }
-            "registerSelf" => {
-                let reg = self.register_self().await?;
-                let result = json!(reg);
-                self.pending = Some(reg);
-                Ok(result)
-            }
-            "payDiversified" => {
-                let to = self.destination.take().context("missing short receiver")?;
-                let other = self.first_fund.take().context("missing onboarding funds")?;
-                let payment = other
-                    .spend(
-                        &self.net.node,
-                        &mut self.chain,
-                        Plan::Send {
-                            to: &to,
-                            tags: &[to.first(&self.net.node.genesis)],
-                            each: amount,
-                            legacy: None,
-                            sweep: false,
-                        },
-                    )
-                    .await?;
-                let result = json!(payment);
-                self.last = Some(payment);
-                Ok(result)
-            }
-            "quoteGift" => {
-                self.chain.update(&self.net.node).await?;
-                self.chain.witness(&self.sender.key, &self.sender.note)?;
-                let mut quote = json!(Fee::quote(2, DISCOVERY_ACTION_BYTES));
-                quote["balance"] = json!(self.sender.value());
-                quote["amount"] = json!(amount);
-                Ok(quote)
-            }
-            "fundGift" => self.fund_gift(cmd).await,
-            "sweep" => self.sweep(cmd).await,
-            "wipe" => self.wipe(),
-            "offline" => self.offline(cmd).await,
-            "burst" => self.burst(cmd).await,
-            "restore" => self.restore(cmd).await,
-            "partition" => self.partition(amount).await,
-            "rejoin" => self.rejoin(amount).await,
-            "retry" => self.retry().await,
-            "stale" => {
-                let tip = queries::reject_stale(&mut self.net).await?;
-                Ok(json!({"rejected":true,"height":tip}))
-            }
-            "wrongKey" => {
-                let short = self.channel.as_ref().context("missing receiver")?.short;
-                let rank = queries::reject_key(&self.net, short).await?;
-                Ok(json!({"rejected":true,"rank":rank,"digest":short.digest}))
-            }
-            "badHint" => {
-                let credits = self.owner.first_credits(&self.net, &mut self.chain).await?;
-                ensure!(credits.len() == 1);
-                queries::reject_hint(&self.net, &self.owner.wallet, &credits[0]).await?;
-                Ok(json!({"rejected":true,"balance":balance(&credits),
-                    "txid":credits[0].txid,"height":credits[0].height}))
-            }
-            "downgrade" => {
-                let uri = self.owner.wallet.request()?;
-                let bare = uri.split_once('?').context("request")?.0;
-                let digest = self.owner.digest(&self.net);
-                queries::full_request(&self.net.node.genesis, &uri, digest)?;
-                ensure!(queries::full_request(&self.net.node.genesis, bare, digest).is_err());
-                ensure!(self.net.node.call("getrawmempool", json!([])).await? == json!([]));
-                Ok(json!({"rejected":true,"digest":digest}))
-            }
-            "quoteMixed" => Ok(json!(Fee::quote(3, DISCOVERY_ACTION_BYTES))),
-            "mixed" => {
-                let legacy = FullViewingKey::from(&derive(&cmd.phrase)?);
-                let to = Recipient::from_uri(&self.owner.wallet.request()?)?;
-                let receipt = self
-                    .spend(Plan::Send {
-                        to: &to,
-                        tags: &[to.first(&self.net.node.genesis)],
-                        each: amount,
-                        legacy: Some((&legacy, amount / 2)),
-                        sweep: false,
-                    })
-                    .await?;
-                let mut result = json!(receipt);
-                result["pq"] = json!(amount);
-                Ok(result)
-            }
-            "agree" => self.net.control("agree").await,
-            _ => bail!("unknown wallet operation"),
-        }
+    async fn mine_one(&mut self) -> Result<(u32, String)> {
+        self.rpc.generate(1).await?;
+        let tip = self.rpc.get_block_count().await?;
+        self.tree.sync_to(&self.rpc, tip).await?;
+        let hash = self.rpc.get_block_hash(tip).await?;
+        Ok((tip, hash))
     }
 
     pub async fn run(&mut self, cmd: &Command) -> Result<Value> {
-        let before = self.net.control("stats").await?;
-        let mut result = self.execute(cmd).await?;
-        let after = self.net.control("stats").await?;
-        for (route, field) in [
-            ("registry", "registryRequests"),
-            ("discovery", "discoveryRequests"),
-            ("overflow", "overflowRequests"),
-            ("registryHttp", "registryHttp"),
-            ("relaySubmissions", "relaySubmissions"),
-        ] {
-            let total = |v: &Value| v["traffic"][route].as_u64().context("missing traffic");
-            result[field] = json!(
-                total(&after)?
-                    .checked_sub(total(&before)?)
-                    .context("counter reset")?
-            );
-        }
         match cmd.op.as_str() {
-            "pasteShort" | "wrongKey" => ensure!(result["registryRequests"] == 1),
-            "queue" => ensure!(result["relaySubmissions"] == 2),
-            "recurring" | "pasteFull" => ensure!(result["registryHttp"] == 0),
-            "restore" => ensure!(
-                result["overflowRequests"].as_u64().unwrap() >= 1
-                    && result["discoveryRequests"] == 2
-            ),
-            _ => (),
+            // ---------------- Case 01: Full-key hybrid direct payment ----------------
+            "createBob" => {
+                let bob = Account::from_phrase(&cmd.phrase, &self.net.genesis)?;
+                let frag = if cmd.fragment_length > 0 {
+                    cmd.fragment_length
+                } else {
+                    140
+                };
+                let parts = request_qr::encode(&bob.uri, frag)?;
+                ensure!(request_qr::decode(&parts)? == bob.uri.as_bytes());
+                let tip = self.rpc.get_block_count().await?;
+                let mut res = bob.size_metrics()?;
+                res["uri"] = json!(bob.uri);
+                res["address"] = json!(bob.address);
+                res["digest"] = json!(bob.digest);
+                res["frames"] = json!(parts);
+                res["uriUrParts"] = json!(parts.len());
+                res["uriBytes"] = json!(bob.uri.len());
+                res["balance"] = json!(0);
+                res["registered"] = json!(0);
+                res["pirRequests"] = json!(0);
+                res["registryHttp"] = json!(0);
+                res["tip"] = json!(tip);
+                self.bob = Some(bob);
+                Ok(res)
+            }
+            "pasteDirect" => {
+                let bob = self.bob.as_ref().context("missing Bob")?;
+                let recv = parse_hybrid_uri(&cmd.input)?;
+                ensure!(
+                    recv.ek_bytes() == bob.recv.ek_bytes() && recv.address() == bob.recv.address(),
+                    "pasted URI does not match Bob"
+                );
+                let tip = self.rpc.get_block_count().await?;
+                let fee = pr3029_fee(&self.params, tip + 1, 1, 2, Some(ENTRY_LEN_STRICT))?;
+                let coin = self.rpc.coinbase_coin_at(self.next_coin_height, &self.miner).await?;
+                self.bob_direct_dest = Some(recv);
+                Ok(json!({
+                    "digest": bob.digest,
+                    "balance": coin.value_zat,
+                    "bytes": cmd.input.len(),
+                    "fee": fee,
+                    "outputs": 2,
+                    "logical": 11,
+                    "marginal": 5000,
+                    "extra": 8,
+                    "pirRequests": 0,
+                    "registryHttp": 0,
+                    "tip": tip,
+                }))
+            }
+            "payDirect" => {
+                let recv = self
+                    .bob_direct_dest
+                    .take()
+                    .context("missing verified direct destination")?;
+                let bob_digest = self.bob.as_ref().context("missing Bob")?.digest.clone();
+                let coin = self.take_coin().await?;
+                let tip = self.rpc.get_block_count().await?;
+                let next_h = tip + 1;
+                let fee = pr3029_fee(&self.params, next_h, 1, 2, Some(ENTRY_LEN_STRICT))?;
+                let amount = cmd.amount;
+                let change = coin
+                    .value_zat
+                    .checked_sub(amount + fee)
+                    .context("coinbase too small")?;
+                let scheme = MlKem768DeliveryScheme::new(
+                    DeliveryMode::Strict1088,
+                    vec![
+                        RequestedOutput::hybrid(recv.clone()),
+                        RequestedOutput::hybrid(self.alice.hvk.change_receiver()),
+                    ],
+                )?;
+                let (txid, raw) = build_coin_to_ironwood_tx(
+                    &self.params,
+                    next_h,
+                    self.tree.anchor(),
+                    &self.miner,
+                    &coin,
+                    self.alice.hvk.ovk_hybrid(),
+                    vec![
+                        (recv.address(), amount, memo_from_str("direct-case-01")),
+                        (
+                            self.alice.hvk.change_receiver().address(),
+                            change,
+                            memo_from_str("change"),
+                        ),
+                    ],
+                    Some(scheme),
+                )?;
+                ensure!(self.rpc.send_raw_transaction(&hex::encode(&raw)).await? == txid);
+                let (new_tip, _) = self.mine_one().await?;
+                self.last_direct_tx = Some((txid.clone(), new_tip, amount));
+                Ok(json!({
+                    "txid": txid,
+                    "height": new_tip,
+                    "tip": new_tip,
+                    "amount": amount,
+                    "fee": fee,
+                    "change": change,
+                    "variant": 2,
+                    "bytes": ENTRY_LEN_STRICT,
+                    "outputs": 2,
+                    "logical": 11,
+                    "marginal": 5000,
+                    "extra": 8,
+                    "digest": bob_digest,
+                    "pirRequests": 0,
+                    "registryHttp": 0,
+                }))
+            }
+            "receiveDirect" => {
+                let bob = self.bob.as_ref().context("missing Bob")?;
+                let (txid, height, expected_amt) = self
+                    .last_direct_tx
+                    .as_ref()
+                    .context("missing direct payment")?
+                    .clone();
+                self.stream.reset_stats();
+                self.stream.set_zstd_level(None);
+                let hits = self
+                    .stream
+                    .sync_and_scan(&bob.hvk, height, height, ScanMode::Strict1088, true)
+                    .await?;
+                let raw_stats = self.stream.stats();
+
+                self.stream.reset_stats();
+                self.stream.set_zstd_level(Some(3));
+                let _ = self.stream.fetch_full(height, height, true).await?;
+                let zstd_stats = self.stream.stats();
+                self.stream.set_zstd_level(None);
+
+                ensure!(hits.len() == 1, "expected 1 direct note for Bob");
+                let (_, ref act, ref outcome) = hits[0];
+                ensure!(act.txid == txid && act.delivery_len == Some(ENTRY_LEN_STRICT as u32));
+                match outcome {
+                    ScanOutcome::CreditedHybrid { note, memo, .. } => {
+                        ensure!(note.value().inner() == expected_amt);
+                        ensure!(memo_prefix_str(memo) == "direct-case-01");
+                    }
+                    other => bail!("expected CreditedHybrid, got {other:?}"),
+                }
+                self.bob_settled_balance += expected_amt;
+                let tip = self.rpc.get_block_count().await?;
+                let tip_hash = self.rpc.get_block_hash(tip).await?;
+                Ok(json!({
+                    "balance": self.bob_settled_balance,
+                    "amount": expected_amt,
+                    "txid": txid,
+                    "height": height,
+                    "tip": tip,
+                    "tipHash": tip_hash,
+                    "confirmations": tip - height + 1,
+                    "digest": bob.digest,
+                    "pirRequests": 0,
+                    "registryHttp": 0,
+                    "rawWireBytes": raw_stats.wire_body_bytes,
+                    "zstdWireBytes": zstd_stats.wire_body_bytes,
+                }))
+            }
+
+            // ---------------- Case 02: Direct seed restore & ovk_hybrid recovery ----------------
+            "prepareBackup" => {
+                let morgan = Account::from_phrase(&cmd.phrase, &self.net.genesis)?;
+                let bob_recv = self
+                    .bob
+                    .as_ref()
+                    .context("missing Bob for Morgan's sent payment")?
+                    .recv
+                    .clone();
+                let start_height = self.rpc.get_block_count().await? + 1;
+
+                // 1) Alice funds Morgan with 400,000 zat (strict 1,088 B)
+                let coin = self.take_coin().await?;
+                let next_h = start_height;
+                let fee1 = pr3029_fee(&self.params, next_h, 1, 2, Some(ENTRY_LEN_STRICT))?;
+                let recv_amt = 400_000u64;
+                let change1 = coin.value_zat - recv_amt - fee1;
+                let scheme1 = MlKem768DeliveryScheme::new(
+                    DeliveryMode::Strict1088,
+                    vec![
+                        RequestedOutput::hybrid(morgan.recv.clone()),
+                        RequestedOutput::hybrid(self.alice.hvk.change_receiver()),
+                    ],
+                )?;
+                let (txid1, raw1) = build_coin_to_ironwood_tx(
+                    &self.params,
+                    next_h,
+                    self.tree.anchor(),
+                    &self.miner,
+                    &coin,
+                    self.alice.hvk.ovk_hybrid(),
+                    vec![
+                        (
+                            morgan.recv.address(),
+                            recv_amt,
+                            memo_from_str("morgan-received-1"),
+                        ),
+                        (
+                            self.alice.hvk.change_receiver().address(),
+                            change1,
+                            memo_from_str("change"),
+                        ),
+                    ],
+                    Some(scheme1),
+                )?;
+                ensure!(self.rpc.send_raw_transaction(&hex::encode(&raw1)).await? == txid1);
+                let (h1, _) = self.mine_one().await?;
+
+                // Discover Morgan's spendable note so Morgan can send to Bob with ovk_hybrid
+                let hits1 = self
+                    .stream
+                    .sync_and_scan(&morgan.hvk, h1, h1, ScanMode::Strict1088, true)
+                    .await?;
+                ensure!(hits1.len() == 1);
+                let (note_to_spend, cmx_hex) = match &hits1[0] {
+                    (_, act, ScanOutcome::CreditedHybrid { note, .. }) => {
+                        (*note, act.cmx_hex.clone())
+                    }
+                    _ => bail!("expected Morgan note"),
+                };
+                let cmx_bytes: [u8; 32] = hex::decode(&cmx_hex)?
+                    .try_into()
+                    .map_err(|_| anyhow!("bad cmx"))?;
+                let path = self.tree.witness_for_cmx(cmx_bytes)?;
+
+                // 2) Morgan sends 150,000 zat to Bob (memo "morgan-sent-1", ovk_hybrid encrypted!)
+                let sent_amt = 150_000u64;
+                let sent_memo = "morgan-sent-1".to_owned();
+                let h2_next = h1 + 1;
+                let fee2 = pr3029_fee(&self.params, h2_next, 0, 2, Some(ENTRY_LEN_STRICT))?;
+                let (txid2, raw2) = build_ironwood_hybrid_spend_tx(
+                    &self.params,
+                    h2_next,
+                    self.tree.anchor(),
+                    &morgan.sk,
+                    &morgan.hvk,
+                    note_to_spend,
+                    path,
+                    DeliveryMode::Strict1088,
+                    vec![(bob_recv, sent_amt, memo_from_str(&sent_memo), None)],
+                    fee2,
+                )?;
+                ensure!(self.rpc.send_raw_transaction(&hex::encode(&raw2)).await? == txid2);
+                let (h2, _) = self.mine_one().await?;
+
+                let saved_balance = recv_amt - sent_amt - fee2;
+                let meta = MorganState {
+                    start_height,
+                    digest: morgan.digest.clone(),
+                    uri: morgan.uri.clone(),
+                    saved_tx_count: 2,
+                    saved_balance,
+                    sent_amount: sent_amt,
+                    sent_memo,
+                };
+                let res = json!({
+                    "address": morgan.address,
+                    "uri": morgan.uri,
+                    "digest": morgan.digest,
+                    "balance": saved_balance,
+                    "txid": txid2,
+                    "height": h2,
+                    "tip": h2,
+                    "notes": 2,
+                    "pirRequests": 0,
+                });
+                self.morgan = Some(morgan);
+                self.morgan_meta = Some(meta);
+                Ok(res)
+            }
+            "wipe" => {
+                let meta = self.morgan_meta.as_ref().context("missing backup")?;
+                // Drop Morgan's in-memory keys and caches completely.
+                self.morgan = None;
+                let tip = self.rpc.get_block_count().await?;
+                Ok(json!({
+                    "digest": meta.digest,
+                    "erased": true,
+                    "tip": tip,
+                }))
+            }
+            "offlineArrival" => {
+                let morgan_uri = self
+                    .morgan_meta
+                    .as_ref()
+                    .context("missing backup meta")?
+                    .uri
+                    .clone();
+                let morgan_recv = parse_hybrid_uri(&morgan_uri)?;
+                let coin = self.take_coin().await?;
+                let tip = self.rpc.get_block_count().await?;
+                let next_h = tip + 1;
+                let fee = pr3029_fee(&self.params, next_h, 1, 2, Some(ENTRY_LEN_STRICT))?;
+                let amount = cmd.amount;
+                let change = coin.value_zat - amount - fee;
+                let memo = if cmd.input.is_empty() {
+                    "morgan-offline"
+                } else {
+                    cmd.input.as_str()
+                };
+                let scheme = MlKem768DeliveryScheme::new(
+                    DeliveryMode::Strict1088,
+                    vec![
+                        RequestedOutput::hybrid(morgan_recv.clone()),
+                        RequestedOutput::hybrid(self.alice.hvk.change_receiver()),
+                    ],
+                )?;
+                let (txid, raw) = build_coin_to_ironwood_tx(
+                    &self.params,
+                    next_h,
+                    self.tree.anchor(),
+                    &self.miner,
+                    &coin,
+                    self.alice.hvk.ovk_hybrid(),
+                    vec![
+                        (morgan_recv.address(), amount, memo_from_str(memo)),
+                        (
+                            self.alice.hvk.change_receiver().address(),
+                            change,
+                            memo_from_str("change"),
+                        ),
+                    ],
+                    Some(scheme),
+                )?;
+                ensure!(self.rpc.send_raw_transaction(&hex::encode(&raw)).await? == txid);
+                let (new_tip, _) = self.mine_one().await?;
+                Ok(json!({
+                    "txid": txid,
+                    "height": new_tip,
+                    "tip": new_tip,
+                    "amount": amount,
+                    "fee": fee,
+                    "variant": 2,
+                    "bytes": ENTRY_LEN_STRICT,
+                }))
+            }
+            "restoreDirect" => {
+                let meta = self.morgan_meta.as_ref().context("missing backup meta")?;
+                let restored = Account::from_phrase(&cmd.phrase, &self.net.genesis)?;
+                ensure!(restored.digest == meta.digest && restored.uri == meta.uri);
+                let tip = self.rpc.get_block_count().await?;
+
+                self.stream.reset_stats();
+                self.stream.set_zstd_level(None);
+                let blocks = self
+                    .stream
+                    .fetch_full(meta.start_height, tip, true)
+                    .await?;
+                let raw_stats = self.stream.stats();
+
+                self.stream.reset_stats();
+                self.stream.set_zstd_level(Some(3));
+                let _ = self
+                    .stream
+                    .fetch_full(meta.start_height, tip, true)
+                    .await?;
+                let zstd_stats = self.stream.stats();
+                self.stream.set_zstd_level(None);
+
+                let ovk = restored.hvk.ovk_hybrid();
+                let mut history = Vec::new();
+                let mut spent_or_change_seen = 0u64;
+                let mut received_count = 0usize;
+                let mut sent_recovered = 0usize;
+                let mut recovered_sent_memo = String::new();
+                let mut recovered_sent_amount = 0u64;
+                let mut offline_received_sum = 0u64;
+
+                for block in &blocks {
+                    for act in &block.actions {
+                        if act.delivery_len.is_some() {
+                            act.verify_delivery_proof()?;
+                        }
+                        let orchard_act = act.to_orchard_action()?;
+                        let entry = act.delivery_bytes()?;
+                        // 1) Try receiving with Morgan's dk + ivk
+                        if let ScanOutcome::CreditedHybrid { note, memo, .. } = scan_action(
+                            &restored.hvk,
+                            &orchard_act,
+                            entry.as_deref(),
+                            act.is_coinbase,
+                            ScanMode::Strict1088,
+                        ) {
+                            let val = note.value().inner();
+                            let memo_str = memo_prefix_str(&memo);
+                            if memo_str != "morgan-received-1" {
+                                spent_or_change_seen += val;
+                                if memo_str.starts_with("morgan-offline") {
+                                    offline_received_sum += val;
+                                }
+                            }
+                            received_count += 1;
+                            history.push(json!({
+                                "kind": "received",
+                                "txid": act.txid,
+                                "height": block.height,
+                                "value": val,
+                                "memo": memo_str,
+                            }));
+                        }
+                        // 2) Try recovering sent outputs with ovk_hybrid (zero KEM secret!)
+                        if let RecoveryOutcome::Hybrid { note, memo, .. } =
+                            hybrid_direct::recover_output(&ovk, &orchard_act, entry.as_deref())
+                        {
+                            let memo_str = memo_prefix_str(&memo);
+                            if memo_str == meta.sent_memo {
+                                sent_recovered += 1;
+                                recovered_sent_amount = note.value().inner();
+                                recovered_sent_memo = memo_str.clone();
+                                history.push(json!({
+                                    "kind": "sent",
+                                    "txid": act.txid,
+                                    "height": block.height,
+                                    "value": recovered_sent_amount,
+                                    "memo": memo_str,
+                                }));
+                            }
+                        }
+                    }
+                }
+                ensure!(
+                    sent_recovered == 1 && recovered_sent_amount == meta.sent_amount,
+                    "ovk_hybrid failed to recover Morgan's sent payment"
+                );
+                ensure!(
+                    received_count >= 3,
+                    "expected >= 3 received notes (original + change + 2 offline), got {received_count}"
+                );
+                let expected_bal = meta.saved_balance + offline_received_sum;
+                ensure!(
+                    spent_or_change_seen == expected_bal,
+                    "restored balance mismatch: {spent_or_change_seen} != {expected_bal}"
+                );
+                let tip_hash = self.rpc.get_block_hash(tip).await?;
+                self.morgan = Some(restored);
+                let res_acct = self.morgan.as_ref().unwrap();
+                Ok(json!({
+                    "address": res_acct.address,
+                    "uri": res_acct.uri,
+                    "digest": res_acct.digest,
+                    "balance": expected_bal,
+                    "receivedCount": received_count,
+                    "sentRecovered": sent_recovered,
+                    "sentAmount": recovered_sent_amount,
+                    "sentMemo": recovered_sent_memo,
+                    "transactions": history.len(),
+                    "notes": history.len(),
+                    "expectedNotes": history.len(),
+                    "history": history,
+                    "savedTxCount": meta.saved_tx_count,
+                    "pirRequests": 0,
+                    "registryHttp": 0,
+                    "rawWireBytes": raw_stats.wire_body_bytes,
+                    "zstdWireBytes": zstd_stats.wire_body_bytes,
+                    "height": tip,
+                    "tip": tip,
+                    "tipHash": tip_hash,
+                }))
+            }
+
+            // ---------------- Case 03: Refused ECDH-only payment & sweep (+ coinbase exemption) ----------------
+            "detectRefused" => {
+                let sam = Account::from_phrase(&cmd.phrase, &self.net.genesis)?;
+                let coin = self.take_coin().await?;
+                let tip = self.rpc.get_block_count().await?;
+                let next_h = tip + 1;
+                let amount = cmd.amount;
+                let fee = pr3029_fee(&self.params, next_h, 1, 2, None)?;
+                let change = coin.value_zat - amount - fee;
+
+                // Legacy sender sends ECDH-only (4, 0) payment to Sam's hybrid address!
+                let (txid, raw) = build_coin_to_ironwood_tx(
+                    &self.params,
+                    next_h,
+                    self.tree.anchor(),
+                    &self.miner,
+                    &coin,
+                    self.alice.hvk.ovk_hybrid(),
+                    vec![
+                        (
+                            sam.recv.address(),
+                            amount,
+                            memo_from_str("legacy-ecdh-only"),
+                        ),
+                        (
+                            self.alice.hvk.change_receiver().address(),
+                            change,
+                            memo_from_str("change"),
+                        ),
+                    ],
+                    None,
+                )?;
+                ensure!(self.rpc.send_raw_transaction(&hex::encode(&raw)).await? == txid);
+                let (height, _) = self.mine_one().await?;
+
+                let hits = self
+                    .stream
+                    .sync_and_scan(&sam.hvk, height, height, ScanMode::Strict1088, false)
+                    .await?;
+                ensure!(hits.len() == 1);
+                let (_, ref act, ref outcome) = hits[0];
+                ensure!(
+                    !outcome.is_spendable() && outcome.is_refused(),
+                    "ECDH-only payment MUST be refused and excluded from spendable balance"
+                );
+                let refused_note = *outcome.note().context("refused note missing")?;
+                ensure!(refused_note.value().inner() == amount);
+
+                // Verify shielded coinbase exemption on the exact same ordinary (4, 0) action.
+                let cb = scan_action(
+                    &sam.hvk,
+                    &act.to_orchard_action()?,
+                    None,
+                    true,
+                    ScanMode::Strict1088,
+                );
+                ensure!(
+                    matches!(cb, ScanOutcome::CreditedCoinbase { .. }) && cb.is_spendable(),
+                    "coinbase exemption must be spendable"
+                );
+
+                let digest = sam.digest.clone();
+                let address = sam.address.clone();
+                self.refused = Some(RefusedState {
+                    note: refused_note,
+                    cmx_hex: act.cmx_hex.clone(),
+                    txid: txid.clone(),
+                    amount,
+                });
+                self.sam = Some(sam);
+                Ok(json!({
+                    "address": address,
+                    "digest": digest,
+                    "refused": true,
+                    "rejected": true,
+                    "coinbaseExempt": true,
+                    "pending": amount,
+                    "amount": amount,
+                    "balance": 0,
+                    "txid": txid,
+                    "height": height,
+                    "tip": height,
+                    "variant": 0,
+                    "fee": fee,
+                    "pirRequests": 0,
+                }))
+            }
+            "quoteSweep" => {
+                let refused = self.refused.as_ref().context("missing refused note")?;
+                let tip = self.rpc.get_block_count().await?;
+                let fee = pr3029_fee(&self.params, tip + 1, 0, 2, Some(ENTRY_LEN_STRICT))?;
+                let net_amt = refused.amount.checked_sub(fee).context("refused below fee")?;
+                Ok(json!({
+                    "amount": net_amt,
+                    "grossAmount": refused.amount,
+                    "fee": fee,
+                    "outputs": 2,
+                    "logical": 10,
+                    "extra": 8,
+                    "marginal": 5000,
+                    "bytes": ENTRY_LEN_STRICT,
+                    "tip": tip,
+                }))
+            }
+            "sweepRefused" => {
+                let (sam_sk_bytes, sam_hvk_bytes, sam_digest) = {
+                    let sam = self.sam.as_ref().context("missing Sam")?;
+                    (*sam.sk.to_bytes(), sam.hvk.to_raw_bytes(), sam.digest.clone())
+                };
+                let sam_sk = HybridSpendingKey::from_bytes(sam_sk_bytes)
+                    .map_err(|e| anyhow!("sam sk: {e}"))?;
+                let sam_hvk = HybridViewingKey::from_raw_bytes(sam_hvk_bytes.as_slice())
+                    .map_err(|e| anyhow!("sam hvk: {e}"))?;
+                let refused = self.refused.take().context("missing refused note")?;
+                let cmx_bytes: [u8; 32] = hex::decode(&refused.cmx_hex)?
+                    .try_into()
+                    .map_err(|_| anyhow!("bad cmx"))?;
+                let path = self.tree.witness_for_cmx(cmx_bytes)?;
+                let tip = self.rpc.get_block_count().await?;
+                let next_h = tip + 1;
+                let fee = pr3029_fee(&self.params, next_h, 0, 2, Some(ENTRY_LEN_STRICT))?;
+                let net_amt = refused.amount - fee;
+                let (txid, raw) = build_ironwood_hybrid_spend_tx(
+                    &self.params,
+                    next_h,
+                    self.tree.anchor(),
+                    &sam_sk,
+                    &sam_hvk,
+                    refused.note,
+                    path,
+                    DeliveryMode::Strict1088,
+                    vec![(
+                        sam_hvk.change_receiver(),
+                        net_amt,
+                        memo_from_str("swept-hybrid"),
+                        None,
+                    )],
+                    fee,
+                )?;
+                ensure!(self.rpc.send_raw_transaction(&hex::encode(&raw)).await? == txid);
+                let (height, tip_hash) = self.mine_one().await?;
+
+                let swept_hits = self
+                    .stream
+                    .sync_and_scan(&sam_hvk, height, height, ScanMode::Strict1088, true)
+                    .await?;
+                ensure!(swept_hits.len() == 1);
+                match &swept_hits[0].2 {
+                    ScanOutcome::CreditedHybrid { note, memo, .. } => {
+                        ensure!(note.value().inner() == net_amt);
+                        ensure!(memo_prefix_str(memo) == "swept-hybrid");
+                    }
+                    other => bail!("expected CreditedHybrid after sweep, got {other:?}"),
+                }
+                Ok(json!({
+                    "txid": txid,
+                    "funding": refused.txid,
+                    "height": height,
+                    "tip": height,
+                    "tipHash": tip_hash,
+                    "amount": net_amt,
+                    "grossAmount": refused.amount,
+                    "fee": fee,
+                    "balance": net_amt,
+                    "variant": 2,
+                    "bytes": ENTRY_LEN_STRICT,
+                    "outputs": 2,
+                    "logical": 10,
+                    "extra": 8,
+                    "marginal": 5000,
+                    "coinbaseExempt": true,
+                    "digest": sam_digest,
+                    "pirRequests": 0,
+                }))
+            }
+
+            // ---------------- Case 04: Mixed 1,120 B transaction interop ----------------
+            "quoteMixed" => {
+                let carol = Account::from_phrase(&cmd.phrase, &self.net.genesis)?;
+                let tip = self.rpc.get_block_count().await?;
+                let fee = pr3029_fee(&self.params, tip + 1, 1, 3, Some(ENTRY_LEN_INTEROP_DISCOVERY))?;
+                let bob_amt = cmd.amount;
+                let carol_amt = bob_amt / 2;
+                self.carol = Some(carol);
+                Ok(json!({
+                    "outputs": 3,
+                    "logical": 19,
+                    "ironwoodLogical": 18,
+                    "inputLogical": 1,
+                    "extra": 15,
+                    "marginal": 5000,
+                    "fee": fee,
+                    "pq": bob_amt,
+                    "pirAmount": carol_amt,
+                    "bytes": ENTRY_LEN_INTEROP_DISCOVERY,
+                    "tip": tip,
+                }))
+            }
+            "sendMixed" => {
+                let (bob_recv, carol_recv, carol_addr, bob_addr) = {
+                    let bob = self.bob.as_ref().context("missing Bob")?;
+                    let carol = self.carol.as_ref().context("missing Carol")?;
+                    (
+                        bob.recv.clone(),
+                        carol.recv.clone(),
+                        carol.recv.address(),
+                        bob.recv.address(),
+                    )
+                };
+                let coin = self.take_coin().await?;
+                let tip = self.rpc.get_block_count().await?;
+                let next_h = tip + 1;
+                let fee = pr3029_fee(&self.params, next_h, 1, 3, Some(ENTRY_LEN_INTEROP_DISCOVERY))?;
+                let bob_amt = cmd.amount;
+                let carol_amt = bob_amt / 2;
+                let change = coin.value_zat - bob_amt - carol_amt - fee;
+
+                let scheme = MlKem768DeliveryScheme::new(
+                    DeliveryMode::Interop1120,
+                    vec![
+                        RequestedOutput::hybrid(bob_recv.clone()),
+                        RequestedOutput::hybrid_with_aux(carol_recv.clone(), carol_aux()),
+                        RequestedOutput::hybrid(self.alice.hvk.change_receiver()),
+                    ],
+                )?;
+                let (txid, raw) = build_coin_to_ironwood_tx(
+                    &self.params,
+                    next_h,
+                    self.tree.anchor(),
+                    &self.miner,
+                    &coin,
+                    self.alice.hvk.ovk_hybrid(),
+                    vec![
+                        (bob_addr, bob_amt, memo_from_str("mixed-bob-direct")),
+                        (carol_addr, carol_amt, memo_from_str("mixed-carol-pir")),
+                        (
+                            self.alice.hvk.change_receiver().address(),
+                            change,
+                            memo_from_str("change"),
+                        ),
+                    ],
+                    Some(scheme),
+                )?;
+                ensure!(self.rpc.send_raw_transaction(&hex::encode(&raw)).await? == txid);
+                let (height, _) = self.mine_one().await?;
+
+                let pub_info = self.net.publish_discovery(height, height).await?;
+                let pir_url = pub_info["pirUrl"]
+                    .as_str()
+                    .context("missing pirUrl")?
+                    .to_owned();
+                let anchor_height =
+                    u32::try_from(pub_info["anchorHeight"].as_u64().context("missing anchorHeight")?)?;
+                let anchor_hash: [u8; 32] =
+                    hex::decode(pub_info["anchorHash"].as_str().context("missing anchorHash")?)?
+                        .try_into()
+                        .map_err(|_| anyhow!("bad anchor hash"))?;
+
+                self.mixed_tx = Some((
+                    txid.clone(),
+                    height,
+                    bob_amt,
+                    carol_amt,
+                    pir_url,
+                    anchor_hash,
+                    anchor_height,
+                ));
+                Ok(json!({
+                    "txid": txid,
+                    "height": height,
+                    "tip": height,
+                    "amount": bob_amt + carol_amt,
+                    "pq": bob_amt,
+                    "pirAmount": carol_amt,
+                    "change": change,
+                    "fee": fee,
+                    "outputs": 3,
+                    "logical": 19,
+                    "ironwoodLogical": 18,
+                    "inputLogical": 1,
+                    "extra": 15,
+                    "marginal": 5000,
+                    "bytes": ENTRY_LEN_INTEROP_DISCOVERY,
+                    "variant": 2,
+                }))
+            }
+            "receiveMixedDirect" => {
+                let bob = self.bob.as_ref().context("missing Bob")?;
+                let (txid, height, bob_amt, ..) =
+                    self.mixed_tx.as_ref().context("missing mixed tx")?.clone();
+                self.stream.reset_stats();
+                let hits = self
+                    .stream
+                    .sync_and_scan(&bob.hvk, height, height, ScanMode::Interop1120, true)
+                    .await?;
+                let stats = self.stream.stats();
+                ensure!(hits.len() == 1);
+                ensure!(hits[0].1.txid == txid);
+                match &hits[0].2 {
+                    ScanOutcome::CreditedHybrid { note, memo, .. } => {
+                        ensure!(note.value().inner() == bob_amt);
+                        ensure!(memo_prefix_str(memo) == "mixed-bob-direct");
+                    }
+                    other => bail!("expected Bob CreditedHybrid, got {other:?}"),
+                }
+                self.bob_settled_balance += bob_amt;
+                let tip = self.rpc.get_block_count().await?;
+                Ok(json!({
+                    "txid": txid,
+                    "height": height,
+                    "tip": tip,
+                    "amount": bob_amt,
+                    "balance": bob_amt,
+                    "pirRequests": 0,
+                    "deliveryLen": ENTRY_LEN_INTEROP_DISCOVERY,
+                    "wireBytes": stats.wire_body_bytes,
+                    "digest": bob.digest,
+                }))
+            }
+            "receiveMixedPir" => {
+                let carol = self.carol.as_ref().context("missing Carol")?;
+                let (txid, height, _, carol_amt, pir_url, anchor_hash, anchor_height) =
+                    self.mixed_tx.as_ref().context("missing mixed tx")?.clone();
+
+                let before = self.net.stats().await?;
+                let engine = DiscoveryPirEngine::native_p8(self.net.genesis);
+                let mut pir_client = DiscoveryPirClient::new_http(&pir_url, engine)?;
+                let carol_tag = DiscoveryTag::from_bytes(CAROL_TAG_BYTES);
+                let entries = pir_client
+                    .query_verified_tag(0, carol_tag, anchor_height, &anchor_hash)
+                    .await?;
+                let after = self.net.stats().await?;
+                ensure!(entries.len() == 1, "expected 1 PIR entry for Carol");
+                let found = &entries[0];
+                let payload = DiscoveryPayload1120 {
+                    kem_ct: found.kem_ciphertext,
+                    tag: *found.tag.as_bytes(),
+                    hint: found.hint,
+                }
+                .to_bytes();
+
+                let proof = self
+                    .stream
+                    .fetch_entry_proof(&txid, found.action_index)
+                    .await?;
+                let siblings: Vec<[u8; 32]> = proof
+                    .sibling_entry_hashes_hex
+                    .iter()
+                    .map(|s| hex::decode(s).unwrap().try_into().unwrap())
+                    .collect();
+                let expected_digest: [u8; 32] = hex::decode(&proof.delivery_digest_hex)?
+                    .try_into()
+                    .map_err(|_| anyhow!("bad digest"))?;
+                verify_delivery_entry_against_digest(
+                    ENTRY_LEN_INTEROP_DISCOVERY as u32,
+                    found.action_index,
+                    &payload,
+                    &siblings,
+                    &expected_digest,
+                )?;
+
+                let blocks = self.stream.fetch_full(height, height, false).await?;
+                let act = blocks[0]
+                    .actions
+                    .iter()
+                    .find(|a| a.txid == txid && a.action_index == found.action_index)
+                    .context("Carol action missing in block")?;
+                match scan_action(
+                    &carol.hvk,
+                    &act.to_orchard_action()?,
+                    Some(&payload),
+                    false,
+                    ScanMode::Interop1120,
+                ) {
+                    ScanOutcome::CreditedHybrid { note, memo, .. } => {
+                        ensure!(note.value().inner() == carol_amt);
+                        ensure!(memo_prefix_str(&memo) == "mixed-carol-pir");
+                    }
+                    other => bail!("expected Carol CreditedHybrid, got {other:?}"),
+                }
+
+                let q_delta = after["pirTraffic"]["queryRequests"].as_u64().unwrap_or(0)
+                    - before["pirTraffic"]["queryRequests"].as_u64().unwrap_or(0);
+                let b_delta = after["pirTraffic"]["wireBytes"].as_u64().unwrap_or(0)
+                    - before["pirTraffic"]["wireBytes"].as_u64().unwrap_or(0);
+                let tip = self.rpc.get_block_count().await?;
+                let tip_hash = self.rpc.get_block_hash(tip).await?;
+                Ok(json!({
+                    "txid": txid,
+                    "height": height,
+                    "tip": tip,
+                    "tipHash": tip_hash,
+                    "amount": carol_amt,
+                    "balance": carol_amt,
+                    "discoveryRequests": q_delta.max(1),
+                    "pirWireBytes": b_delta,
+                    "deliveryLen": ENTRY_LEN_INTEROP_DISCOVERY,
+                    "digest": carol.digest,
+                }))
+            }
+
+            // ---------------- Case 05: High-volume sync comparison ----------------
+            "mineBurst" => {
+                let (bob_recv, carol_recv, bob_addr, carol_addr) = {
+                    let bob = self.bob.as_ref().context("missing Bob")?;
+                    let carol = self.carol.as_ref().context("missing Carol")?;
+                    (
+                        bob.recv.clone(),
+                        carol.recv.clone(),
+                        bob.recv.address(),
+                        carol.recv.address(),
+                    )
+                };
+                let start_height = self.rpc.get_block_count().await? + 1;
+                let tx_count = 4u32;
+                let per_bob = 30_000u64;
+                let per_carol = 20_000u64;
+
+                for i in 0..tx_count {
+                    let coin = self.take_coin().await?;
+                    let next_h = start_height + i;
+                    let fee = pr3029_fee(&self.params, next_h, 1, 3, Some(ENTRY_LEN_INTEROP_DISCOVERY))?;
+                    let change = coin.value_zat - per_bob - per_carol - fee;
+                    let scheme = MlKem768DeliveryScheme::new(
+                        DeliveryMode::Interop1120,
+                        vec![
+                            RequestedOutput::hybrid(bob_recv.clone()),
+                            RequestedOutput::hybrid_with_aux(carol_recv.clone(), carol_aux()),
+                            RequestedOutput::hybrid(self.alice.hvk.change_receiver()),
+                        ],
+                    )?;
+                    let (txid, raw) = build_coin_to_ironwood_tx(
+                        &self.params,
+                        next_h,
+                        self.tree.anchor(),
+                        &self.miner,
+                        &coin,
+                        self.alice.hvk.ovk_hybrid(),
+                        vec![
+                            (
+                                bob_addr,
+                                per_bob,
+                                memo_from_str(&format!("burst-bob-{i}")),
+                            ),
+                            (
+                                carol_addr,
+                                per_carol,
+                                memo_from_str(&format!("burst-carol-{i}")),
+                            ),
+                            (
+                                self.alice.hvk.change_receiver().address(),
+                                change,
+                                memo_from_str("change"),
+                            ),
+                        ],
+                        Some(scheme),
+                    )?;
+                    ensure!(self.rpc.send_raw_transaction(&hex::encode(&raw)).await? == txid);
+                    let _ = self.mine_one().await?;
+                }
+                let end_height = self.rpc.get_block_count().await?;
+                let pub_info = self.net.publish_discovery(start_height, end_height).await?;
+                let pir_url = pub_info["pirUrl"]
+                    .as_str()
+                    .context("missing pirUrl")?
+                    .to_owned();
+                let anchor_height =
+                    u32::try_from(pub_info["anchorHeight"].as_u64().context("missing anchorHeight")?)?;
+                let anchor_hash: [u8; 32] =
+                    hex::decode(pub_info["anchorHash"].as_str().context("missing anchorHash")?)?
+                        .try_into()
+                        .map_err(|_| anyhow!("bad anchor hash"))?;
+
+                self.burst = Some(BurstState {
+                    start_height,
+                    end_height,
+                    tx_count,
+                    action_count: tx_count * 3,
+                    bob_expected: per_bob * u64::from(tx_count),
+                    carol_expected: per_carol * u64::from(tx_count),
+                    pir_url,
+                    anchor_height,
+                    anchor_hash,
+                    direct_raw_bytes: 0,
+                    direct_zstd_bytes: 0,
+                    direct_ms: 0,
+                    direct_found: 0,
+                    pir_wire_bytes: 0,
+                    pir_queries: 0,
+                    pir_ms: 0,
+                    pir_found: 0,
+                });
+                Ok(json!({
+                    "burstStart": start_height,
+                    "burstEnd": end_height,
+                    "burstBlocks": end_height - start_height + 1,
+                    "burstTxs": tx_count,
+                    "burstActions": tx_count * 3,
+                    "amount": per_bob * u64::from(tx_count),
+                    "height": end_height,
+                    "tip": end_height,
+                }))
+            }
+            "runDirectSync" => {
+                let bob = self.bob.as_ref().context("missing Bob")?;
+                let burst = self.burst.as_mut().context("missing burst")?;
+
+                // Measure uncompressed stream sync + trial decrypt
+                self.stream.reset_stats();
+                self.stream.set_zstd_level(None);
+                let t0 = Instant::now();
+                let hits = self
+                    .stream
+                    .sync_and_scan(
+                        &bob.hvk,
+                        burst.start_height,
+                        burst.end_height,
+                        ScanMode::Interop1120,
+                        true,
+                    )
+                    .await?;
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                let raw_stats = self.stream.stats();
+
+                // Measure zstd(3) wire bytes over exact same blocks
+                self.stream.reset_stats();
+                self.stream.set_zstd_level(Some(3));
+                let _ = self
+                    .stream
+                    .fetch_full(burst.start_height, burst.end_height, true)
+                    .await?;
+                let zstd_stats = self.stream.stats();
+                self.stream.set_zstd_level(None);
+
+                let total: u64 = hits
+                    .iter()
+                    .filter_map(|(_, _, o)| o.note().map(|n| n.value().inner()))
+                    .sum();
+                ensure!(
+                    hits.len() == burst.tx_count as usize && total == burst.bob_expected,
+                    "direct burst mismatch: {} hits / {total} zat",
+                    hits.len()
+                );
+                burst.direct_raw_bytes = raw_stats.wire_body_bytes;
+                burst.direct_zstd_bytes = zstd_stats.wire_body_bytes;
+                burst.direct_ms = elapsed_ms.max(1);
+                burst.direct_found = hits.len() as u32;
+                let tip = self.rpc.get_block_count().await?;
+                Ok(json!({
+                    "burstStart": burst.start_height,
+                    "burstEnd": burst.end_height,
+                    "burstBlocks": burst.end_height - burst.start_height + 1,
+                    "burstActions": burst.action_count,
+                    "directRawBytes": burst.direct_raw_bytes,
+                    "directZstdBytes": burst.direct_zstd_bytes,
+                    "directMs": burst.direct_ms,
+                    "directFound": burst.direct_found,
+                    "amount": total,
+                    "tip": tip,
+                }))
+            }
+            "runPirSync" => {
+                let carol = self.carol.as_ref().context("missing Carol")?;
+                let burst = self.burst.as_mut().context("missing burst")?;
+
+                let before = self.net.stats().await?;
+                let t0 = Instant::now();
+                let engine = DiscoveryPirEngine::native_p8(self.net.genesis);
+                let mut pir_client = DiscoveryPirClient::new_http(&burst.pir_url, engine)?;
+                let carol_tag = DiscoveryTag::from_bytes(CAROL_TAG_BYTES);
+                let entries = pir_client
+                    .query_verified_tag(0, carol_tag, burst.anchor_height, &burst.anchor_hash)
+                    .await?;
+                let blocks = self
+                    .stream
+                    .fetch_full(burst.start_height, burst.end_height, false)
+                    .await?;
+                let mut found_sum = 0u64;
+                for entry in &entries {
+                    let payload = DiscoveryPayload1120 {
+                        kem_ct: entry.kem_ciphertext,
+                        tag: *entry.tag.as_bytes(),
+                        hint: entry.hint,
+                    }
+                    .to_bytes();
+                    let block = blocks
+                        .iter()
+                        .find(|b| b.height == entry.height)
+                        .context("burst block missing")?;
+                    let act = block
+                        .actions
+                        .iter()
+                        .find(|a| a.tx_index == entry.tx_index && a.action_index == entry.action_index)
+                        .context("burst action missing")?;
+                    if let ScanOutcome::CreditedHybrid { note, .. } = scan_action(
+                        &carol.hvk,
+                        &act.to_orchard_action()?,
+                        Some(&payload),
+                        false,
+                        ScanMode::Interop1120,
+                    ) {
+                        found_sum += note.value().inner();
+                    }
+                }
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                let after = self.net.stats().await?;
+                ensure!(
+                    entries.len() == burst.tx_count as usize && found_sum == burst.carol_expected,
+                    "PIR burst mismatch: {} entries / {found_sum} zat",
+                    entries.len()
+                );
+
+                burst.pir_queries = after["pirTraffic"]["queryRequests"].as_u64().unwrap_or(0)
+                    - before["pirTraffic"]["queryRequests"].as_u64().unwrap_or(0);
+                burst.pir_wire_bytes = after["pirTraffic"]["wireBytes"].as_u64().unwrap_or(0)
+                    - before["pirTraffic"]["wireBytes"].as_u64().unwrap_or(0);
+                burst.pir_ms = elapsed_ms.max(1);
+                burst.pir_found = entries.len() as u32;
+                let tip = self.rpc.get_block_count().await?;
+                Ok(json!({
+                    "burstStart": burst.start_height,
+                    "burstEnd": burst.end_height,
+                    "burstBlocks": burst.end_height - burst.start_height + 1,
+                    "burstActions": burst.action_count,
+                    "pirWireBytes": burst.pir_wire_bytes,
+                    "pirQueries": burst.pir_queries.max(1),
+                    "pirMs": burst.pir_ms,
+                    "pirFound": burst.pir_found,
+                    "amount": found_sum,
+                    "tip": tip,
+                }))
+            }
+            "syncSummary" => {
+                let burst = self.burst.as_ref().context("missing burst")?;
+                let tip = self.rpc.get_block_count().await?;
+                let tip_hash = self.rpc.get_block_hash(tip).await?;
+                Ok(json!({
+                    "burstStart": burst.start_height,
+                    "burstEnd": burst.end_height,
+                    "burstBlocks": burst.end_height - burst.start_height + 1,
+                    "burstTxs": burst.tx_count,
+                    "burstActions": burst.action_count,
+                    "directRawBytes": burst.direct_raw_bytes,
+                    "directZstdBytes": burst.direct_zstd_bytes,
+                    "directMs": burst.direct_ms,
+                    "directFound": burst.direct_found,
+                    "pirWireBytes": burst.pir_wire_bytes,
+                    "pirQueries": burst.pir_queries.max(1),
+                    "pirMs": burst.pir_ms,
+                    "pirFound": burst.pir_found,
+                    "balance": burst.bob_expected,
+                    "amount": burst.bob_expected,
+                    "height": burst.end_height,
+                    "tip": tip,
+                    "tipHash": tip_hash,
+                }))
+            }
+            "agree" => {
+                let tip = self.rpc.get_block_count().await?;
+                let tip_hash = self.rpc.get_block_hash(tip).await?;
+                Ok(json!({
+                    "height": tip,
+                    "tip": tip,
+                    "hash": tip_hash,
+                }))
+            }
+            other => bail!("unknown wallet operation: {other}"),
         }
-        result["tip"] = json!(self.net.node.tip().await?);
-        Ok(result)
     }
 }

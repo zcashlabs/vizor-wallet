@@ -1,7 +1,8 @@
 part of 'screen.dart';
 
-/// The disclosure is mounted on receipts and notices only. Do not iterate
-/// arbitrary worker fields here. A recipient can only inspect its own receipt.
+/// Closed by default on every still. Technical metrics, wire sizes, and
+/// protocol verification checks live exclusively inside this disclosure and
+/// the external gallery report.
 class _TechnicalDetails extends StatefulWidget {
   const _TechnicalDetails(this.screen);
   final Nu9Screen screen;
@@ -15,8 +16,6 @@ class _TechnicalDetailsState extends State<_TechnicalDetails> {
 
   Future<void> _toggle() async {
     setState(() => _open = !_open);
-    // On a long receipt the last fields and Done can fall below Activity.
-    // Wait until layout includes the new rows before measuring the end.
     final opened = _open;
     await WidgetsBinding.instance.endOfFrame;
     if (!mounted || _open != opened) return;
@@ -45,8 +44,6 @@ class _TechnicalDetailsState extends State<_TechnicalDetails> {
     final numbers = NumberFormat.decimalPattern(
       Localizations.localeOf(context).toLanguageTag(),
     );
-    // The tip can advance between inclusion and discovery. Never attribute
-    // the latest block to an earlier payment on its receipt.
     final height = d['height'] ?? (d['txid'] == null ? d['tip'] : null);
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -82,24 +79,55 @@ class _TechnicalDetailsState extends State<_TechnicalDetails> {
                 ),
               if (d['digest'] case final String digest)
                 ReviewListRow(
-                  label: context.demo(
-                    widget.screen.stage == Stage.wrongKey
-                        ? DemoLabel.expectedFingerprint
-                        : DemoLabel.fingerprint,
-                  ),
+                  label: context.demo(DemoLabel.fingerprint),
                   value: truncatedTxid(digest),
                   copyText: digest,
                 ),
-              if (d['addressLookups'] ?? d['registryRequests']
-                  case final int count)
+              if (d['registryHttp'] case final int count)
                 ReviewListRow(
                   label: context.demo(DemoLabel.addressChecks),
                   value: numbers.format(count),
                 ),
-              if (d['discoveryRequests'] case final int count)
+              if (d['discoveryRequests'] ?? d['pirRequests']
+                  case final int count)
                 ReviewListRow(
                   label: context.demo(DemoLabel.paymentChecks),
                   value: numbers.format(count),
+                ),
+              if (d['coinbaseExempt'] == true)
+                ReviewListRow(
+                  label: context.demo(DemoLabel.coinbaseCheck),
+                  value: context.demo(DemoLabel.passed),
+                ),
+              if (d['sentRecovered'] case final int count)
+                ReviewListRow(
+                  label: context.demo(DemoLabel.sentRecovered),
+                  value: numbers.format(count),
+                ),
+              if (d['directRawBytes'] case final int bytes)
+                ReviewListRow(
+                  label: context.demo(DemoLabel.directDownloadBytes),
+                  value: '${numbers.format(bytes)} B',
+                ),
+              if (d['directZstdBytes'] case final int bytes)
+                ReviewListRow(
+                  label: context.demo(DemoLabel.compactDownloadBytes),
+                  value: '${numbers.format(bytes)} B',
+                ),
+              if (d['pirWireBytes'] case final int bytes)
+                ReviewListRow(
+                  label: context.demo(DemoLabel.lookupDownloadBytes),
+                  value: '${numbers.format(bytes)} B',
+                ),
+              if (d['directMs'] case final int ms)
+                ReviewListRow(
+                  label: context.demo(DemoLabel.directTime),
+                  value: '${numbers.format(ms)} ms',
+                ),
+              if (d['pirMs'] case final int ms)
+                ReviewListRow(
+                  label: context.demo(DemoLabel.lookupTime),
+                  value: '${numbers.format(ms)} ms',
                 ),
             ],
           ),
@@ -114,21 +142,14 @@ class _Notice extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final (title, body) = switch (screen.stage) {
-      Stage.stale => (DemoLabel.staleTitle, DemoLabel.staleBody),
-      Stage.wrongKey => (DemoLabel.wrongKeyTitle, DemoLabel.wrongKeyBody),
-      Stage.badHint => (DemoLabel.badHintTitle, DemoLabel.badHintBody),
-      Stage.downgrade => (DemoLabel.downgradeTitle, DemoLabel.downgradeBody),
-      _ => throw StateError('Expected a payment check.'),
-    };
     return SendReviewContentColumn(
-      title: context.demo(title),
+      title: context.demo(DemoLabel.refusedTitle),
       titleStyle: AppTypography.headlineLarge,
       children: [
         const _Symbol(AppIcons.shieldKeyhole),
-        _Hint(context.demo(body)),
+        _Hint(context.demo(DemoLabel.refusedBody)),
         _TechnicalDetails(screen),
-        _Action(screen, context.l10n.commonDone),
+        _Action(screen, context.demo(DemoLabel.moveToProtected)),
       ],
     );
   }

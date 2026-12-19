@@ -5,8 +5,8 @@ edition = "2024"
 rust-version = "1.97"
 publish = false
 
-# The regtest wallet uses upstream Orchard v3 and a different P8 revision.
-# Keep both dependency graphs out of the release wallet.
+# Isolated live Zakura PR #3029 direct hybrid + opt-in Discovery PIR worker.
+# Keeps Zakura Common PR #923 and PIR dependency graphs out of Vizor's release wallet.
 [workspace]
 
 [dependencies]
@@ -14,29 +14,37 @@ anyhow = "1"
 axum = "0.7"
 base64 = "0.22"
 bip0039 = { version = "0.12", default-features = false, features = ["rand"] }
-chacha20poly1305 = "0.10"
+bls12_381 = { package = "zakura-bls12-381", path = "/home/ryqford/dev/zcash/.worktrees/common-ironwood-delivery/crates/bls12_381", default-features = false }
 hex = "0.4"
-ironwood-regtest = { path = "../../build/nu9/ironwood-pki-pir/crates/regtest" }
-ironwood-pki-discovery = { path = "../../build/nu9/ironwood-pki-pir/crates/discovery" }
-ironwood-pki-pir = { path = "../../build/nu9/ironwood-pki-pir/crates/pir" }
-ironwood-pki-protocol = { path = "../../build/nu9/ironwood-pki-pir/crates/protocol" }
-ironwood-pki-relay = { path = "../../build/nu9/ironwood-pki-pir/crates/relay" }
+hybrid-direct = { path = "../../build/nu9/ironwood-hybrid-bench/crates/hybrid-direct" }
+incrementalmerkletree = "0.8.1"
+ironwood-pki-discovery = { path = "/home/ryqford/dev/zcash/ironwood-pki-pir/crates/discovery" }
+ironwood-pki-pir = { path = "/home/ryqford/dev/zcash/ironwood-pki-pir/crates/pir" }
+ironwood-pki-protocol = { path = "/home/ryqford/dev/zcash/ironwood-pki-pir/crates/protocol" }
+ironwood-pki-state = { path = "/home/ryqford/dev/zcash/ironwood-pki-pir/crates/state" }
+jubjub = { package = "zakura-jubjub", path = "/home/ryqford/dev/zcash/.worktrees/common-ironwood-delivery/crates/jubjub", default-features = false }
 minicbor = { version = "0.19", features = ["std"] }
-orchard = "=0.17.0-pre.0"
+orchard = { package = "zakura-orchard", path = "/home/ryqford/dev/zcash/.worktrees/common-ironwood-delivery/crates/orchard", default-features = false, features = ["backend-halo2", "circuit", "multicore", "std", "wallet", "zip32-addresses"] }
 rand = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sapling = { package = "zakura-sapling-crypto", path = "/home/ryqford/dev/zcash/.worktrees/common-ironwood-delivery/crates/sapling-crypto" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tower = { version = "0.5", features = ["util"] }
 ur = { git = "https://github.com/KeystoneHQ/ur-rs", tag = "0.3.3" }
-zcash_note_encryption = "0.5.1"
+zakura-pir-adapter = { path = "../../build/nu9/ironwood-hybrid-bench/crates/zakura-pir-adapter" }
+zcash_address = { package = "zakura-address", path = "/home/ryqford/dev/zcash/.worktrees/common-ironwood-delivery/crates/zcash_address", default-features = false, features = ["std"] }
+zcash_primitives = { package = "zakura-primitives", path = "/home/ryqford/dev/zcash/.worktrees/common-ironwood-delivery/crates/zcash_primitives", default-features = false, features = ["std", "circuits", "multicore", "backend-halo2", "transparent-inputs"] }
+zcash_protocol = { package = "zakura-protocol", path = "/home/ryqford/dev/zcash/.worktrees/common-ironwood-delivery/crates/zcash_protocol", default-features = false, features = ["std"] }
+zcash_transparent = { package = "zakura-transparent", path = "/home/ryqford/dev/zcash/.worktrees/common-ironwood-delivery/crates/zcash_transparent", default-features = false, features = ["std", "transparent-inputs"] }
 zeroize = { version = "1", features = ["derive"] }
-zip32 = "0.3"
 
 [patch.crates-io]
+ipir-sp = { git = "https://github.com/valargroup/ipir-sp", rev = "5ea080a3281a01c5459f585e0a1bbbde50ec2bd2" }
 inspiring = { git = "https://github.com/valargroup/ipir-sp", rev = "5ea080a3281a01c5459f585e0a1bbbde50ec2bd2" }
 reinspiring = { git = "https://github.com/valargroup/ipir-sp", rev = "5ea080a3281a01c5459f585e0a1bbbde50ec2bd2" }
+simplepir-kernel = { git = "https://github.com/valargroup/ipir-sp", rev = "5ea080a3281a01c5459f585e0a1bbbde50ec2bd2" }
 
 [profile.dev]
 debug = "line-tables-only"

@@ -10,31 +10,21 @@ class _Result extends ConsumerWidget {
     final d = screen.data;
     final l = context.l10n;
     final hidden = ref.watch(privacyModeProvider);
-    if (stage == Stage.history ||
-        stage == Stage.synced ||
-        screen.scenario == Scenario.reorg) {
+    if (stage == Stage.history) {
       return _Home(screen, hidden);
     }
-    if (stage == Stage.register ||
-        stage == Stage.backup ||
-        stage == Stage.restore) {
-      final (title, hint, action) = switch (stage) {
-        Stage.register => (
-          context.demo(DemoLabel.registered),
-          context.demo(DemoLabel.registrationReady),
-          context.demo(DemoLabel.showAddress),
-        ),
-        Stage.backup => (
-          context.demo(DemoLabel.backupSaved),
-          context.demo(DemoLabel.backupNote),
-          null,
-        ),
-        _ => (
-          context.demo(DemoLabel.found, d['notes']),
-          null,
-          context.demo(DemoLabel.home),
-        ),
-      };
+    if (stage == Stage.backup || stage == Stage.restore) {
+      final (title, hint, action) = stage == Stage.backup
+          ? (
+              context.demo(DemoLabel.backupSaved),
+              context.demo(DemoLabel.backupNote),
+              null,
+            )
+          : (
+              context.demo(DemoLabel.found, d['notes']),
+              null,
+              context.demo(DemoLabel.home),
+            );
       return SendReviewContentColumn(
         title: title,
         titleStyle: AppTypography.headlineLarge,
@@ -46,44 +36,49 @@ class _Result extends ConsumerWidget {
         ],
       );
     }
-    final amount = d['amount'] as int;
-    if (stage == Stage.gift) {
+    if (stage == Stage.burstMine) {
       return SendReviewContentColumn(
-        title: context.demo(DemoLabel.giftReady),
+        title: context.demo(DemoLabel.syncReadyTitle),
         titleStyle: AppTypography.headlineLarge,
         children: [
-          const _Symbol(AppIcons.giftCard),
-          _Amount(_amount(amount, hidden)),
-          _Hint(context.demo(DemoLabel.giftWarning)),
-          _TechnicalDetails(screen),
-          _CopyButton(screen),
+          const _Symbol(AppIcons.wallet),
+          _Hint(context.demo(DemoLabel.syncReadyHint)),
         ],
       );
     }
-    if (stage == Stage.claimed) {
+    if (stage == Stage.compareResult) {
       return SendReviewContentColumn(
-        title: l.activityGiftStatusRedeemed,
+        title: context.demo(DemoLabel.syncDoneTitle),
         titleStyle: AppTypography.headlineLarge,
         children: [
           const _Symbol(AppIcons.checkCircle),
-          _Amount(_amount(amount, hidden, incoming: true)),
-          _Hint(
-            context.demo(
-              DemoLabel.giftSummary,
-              _amount(d['card'] as int, hidden),
-              _amount(d['fee'] as int, hidden),
-            ),
-          ),
+          _Hint(context.demo(DemoLabel.syncDoneHint)),
           _TechnicalDetails(screen),
-          _Action(screen, context.demo(DemoLabel.getShort)),
+          _Action(screen, l.commonDone),
         ],
       );
     }
-    final sent =
-        stage == Stage.pay ||
-        stage == Stage.payFresh ||
-        stage.isRecurringResult ||
-        stage == Stage.sendMixed;
+    final amount = d['amount'] as int;
+    if (stage == Stage.swept) {
+      return SendReviewContentColumn(
+        title: context.demo(DemoLabel.sweptTitle),
+        titleStyle: AppTypography.headlineLarge,
+        children: [
+          const _Symbol(AppIcons.shieldKeyhole),
+          _Amount(_amount(amount, hidden, incoming: true)),
+          _Hint(context.demo(DemoLabel.sweptHint)),
+          _TechnicalDetails(screen),
+          _Action(screen, l.commonDone),
+        ],
+      );
+    }
+    final sent = stage == Stage.pay || stage == Stage.sendMixed;
+    final hint = switch (stage) {
+      Stage.incoming => context.demo(DemoLabel.directFound),
+      Stage.receivedDirect => context.demo(DemoLabel.directReceivedHint),
+      Stage.receivedPir => context.demo(DemoLabel.pirReceivedHint),
+      _ => null,
+    };
     return SendReviewContentColumn(
       title: sent ? l.activityTitleSent : l.commonReceived,
       titleStyle: AppTypography.headlineLarge,
@@ -99,9 +94,7 @@ class _Result extends ConsumerWidget {
               else
                 ReviewListRow(
                   label: l.commonTo,
-                  value: stage.isRecurringResult
-                      ? context.demo(DemoLabel.bob)
-                      : _addressPreview(d['recipient'] as String),
+                  value: _addressPreview(d['recipient'] as String),
                 ),
               ReviewListRow(
                 label: l.commonNetworkFee,
@@ -115,23 +108,9 @@ class _Result extends ConsumerWidget {
               ),
             ],
           ),
-        if (stage.isRecurringResult)
-          _Activity(
-            entries: [
-              for (final item in (d['history'] as List).reversed)
-                (l.activityTitleSent, _amount(item['amount'] as int, hidden)),
-            ],
-            outgoing: true,
-          ),
-        if (!sent && stage != Stage.receivedMixed)
-          _Hint(context.demo(DemoLabel.privateFound)),
-        if (stage != Stage.receivedMixed) _TechnicalDetails(screen),
-        _Action(
-          screen,
-          stage == Stage.first || stage == Stage.second
-              ? context.demo(DemoLabel.again)
-              : l.commonDone,
-        ),
+        if (hint != null) _Hint(hint),
+        _TechnicalDetails(screen),
+        _Action(screen, l.commonDone),
       ],
     );
   }
@@ -142,90 +121,37 @@ class _Home extends StatelessWidget {
   final Nu9Screen screen;
   final bool hidden;
 
-  List<(String, String)> _entries(BuildContext context) {
-    final d = screen.data;
-    final l = context.l10n;
-    String received(int amount) => _amount(amount, hidden, incoming: true);
-    switch (screen.stage) {
-      case Stage.fork:
-        return [];
-      case Stage.separate:
-      case Stage.rejoin:
-        return [
-          (l.activityTitleReceivingVerb, _amount(d['pending'] as int, hidden)),
-        ];
-      case Stage.retry:
-      case Stage.synced:
-        return [
-          for (final item in (d['history'] as List).reversed)
-            (l.commonReceived, received(item['value'] as int)),
-        ];
-      case Stage.history:
-        // An Activity entry groups all the notes in a transaction.
-        final groups = <String, List<int>>{};
-        for (final item in (d['history'] as List).reversed) {
-          (groups[item['txid'] as String] ??= []).add(item['value'] as int);
-        }
-        return [
-          for (final values in groups.values)
-            (
-              values.length == 1
-                  ? l.commonReceived
-                  : context.demo(DemoLabel.group, values.length),
-              received(values.reduce((a, b) => a + b)),
-            ),
-        ];
-      default:
-        throw StateError('Expected an account overview.');
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final d = screen.data;
-    final stage = screen.stage;
-    final pending = stage == Stage.separate || stage == Stage.rejoin;
+    final l = context.l10n;
+    final entries = <(String, String, bool)>[
+      for (final item in (d['history'] as List).reversed)
+        (
+          item['kind'] == 'sent' ? l.activityTitleSent : l.commonReceived,
+          _amount(
+            item['value'] as int,
+            hidden,
+            incoming: item['kind'] != 'sent',
+          ),
+          item['kind'] == 'sent',
+        ),
+    ];
     return SendReviewContentColumn(
       title: context.demo(DemoLabel.balance),
       children: [
         _Amount(_amount(d['balance'] as int, hidden)),
-        if (stage == Stage.rejoin)
-          ReviewWrapCard(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                children: [
-                  const _Spinner(),
-                  const SizedBox(width: AppSpacing.s),
-                  Expanded(child: _Hint(context.demo(DemoLabel.catchingUp))),
-                ],
-              ),
-            ],
-          ),
-        _Activity(entries: _entries(context), pending: pending),
-        if (stage == Stage.retry)
-          _Hint(
-            context.demo(
-              DemoLabel.replaced,
-              _amount(d['pending'] as int, hidden),
-            ),
-          ),
-        if (stage == Stage.history) _Hint(context.demo(DemoLabel.back)),
-        if (!pending && stage != Stage.fork) _TechnicalDetails(screen),
+        _Activity(entries: entries),
+        _Hint(context.demo(DemoLabel.back)),
+        _TechnicalDetails(screen),
       ],
     );
   }
 }
 
 class _Activity extends StatelessWidget {
-  const _Activity({
-    required this.entries,
-    this.outgoing = false,
-    this.pending = false,
-  });
-  final List<(String, String)> entries;
-  final bool outgoing;
-  final bool pending;
+  const _Activity({required this.entries});
+  final List<(String, String, bool)> entries;
 
   @override
   Widget build(BuildContext context) {
@@ -243,7 +169,7 @@ class _Activity extends StatelessWidget {
           padding: const EdgeInsets.all(AppSpacing.sm),
           children: [
             if (entries.isEmpty) _Hint(context.demo(DemoLabel.noPayments)),
-            for (final (label, amount) in entries)
+            for (final (label, amount, outgoing) in entries)
               Row(
                 children: [
                   AppIcon(
@@ -265,20 +191,9 @@ class _Activity extends StatelessWidget {
                   Text(
                     amount,
                     style: AppTypography.bodyLarge.copyWith(
-                      color: outgoing || pending
-                          ? c.text.accent
-                          : c.text.positiveStrong,
+                      color: outgoing ? c.text.accent : c.text.positiveStrong,
                     ),
                   ),
-                  if (pending) ...[
-                    const SizedBox(width: AppSpacing.s),
-                    Text(
-                      context.l10n.commonPending,
-                      style: AppTypography.bodyMedium.copyWith(
-                        color: c.text.primary,
-                      ),
-                    ),
-                  ],
                 ],
               ),
           ],

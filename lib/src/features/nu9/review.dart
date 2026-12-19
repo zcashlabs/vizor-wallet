@@ -11,75 +11,64 @@ class _Review extends StatelessWidget {
     final l = context.l10n;
     final fee = d['fee'] as int;
     final feeRow = ReviewListRow(label: l.commonNetworkFee, value: _draft(fee));
-    if (stage == Stage.registerReview) {
+    if (stage == Stage.sweepReview) {
+      final net = d['amount'] as int;
+      final gross = d['grossAmount'] as int;
       return SendReviewContentColumn(
-        title: context.demo(DemoLabel.registerThis),
+        title: context.demo(DemoLabel.reviewProtection),
         titleStyle: AppTypography.headlineLarge,
         children: [
-          const _Symbol(AppIcons.qr),
-          ReviewWrapCard(mainAxisSize: MainAxisSize.min, children: [feeRow]),
-          _Hint(context.demo(DemoLabel.shielded)),
-          _Action(screen, context.demo(DemoLabel.registerAddress)),
+          const _Symbol(AppIcons.shieldKeyhole),
+          _Amount(_draft(gross)),
+          ReviewWrapCard(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              feeRow,
+              const ReviewWrapDivider(),
+              ReviewListRow(
+                label: context.demo(DemoLabel.protectedLabel),
+                labelColor: context.colors.text.accent,
+                value: _draft(net),
+              ),
+            ],
+          ),
+          _Action(screen, context.demo(DemoLabel.moveToProtected)),
         ],
       );
     }
-    final create = stage == Stage.giftDraft;
-    final redeem = stage == Stage.open;
     final mixed = stage == Stage.quote;
     final amount = mixed
-        ? (d['pq'] as int) + (d['legacy'] as int)
+        ? (d['pq'] as int) + (d['pirAmount'] as int)
         : d['amount'] as int;
-    final total = redeem ? amount - fee : amount + fee;
-    final title = create
-        ? context.demo(DemoLabel.giftCreate)
-        : redeem
-        ? context.demo(DemoLabel.giftReceived)
-        : l.sendPaymentRequestReviewPayment;
+    final total = amount + fee;
     return SendReviewContentColumn(
-      title: title,
+      title: l.sendPaymentRequestReviewPayment,
       titleStyle: AppTypography.headlineLarge,
       children: [
-        if (create || redeem) const _Symbol(AppIcons.giftCardOutline),
         if (!mixed) _Amount(_draft(amount)),
         ReviewWrapCard(
           mainAxisSize: MainAxisSize.min,
           children: [
             if (mixed)
               _Recipients(d, hidden: false)
-            else if (!create && !redeem) ...[
+            else ...[
               ReviewListRow(
                 label: l.commonTo,
-                value: stage.isRecurringReview
-                    ? context.demo(DemoLabel.bob)
-                    : _addressPreview(d['recipient'] as String),
+                value: _addressPreview(d['recipient'] as String),
               ),
-              if (!stage.isRecurringReview) const _Verified(),
+              const _Verified(),
             ],
-            if (mixed)
-              _FeeBreakdown(screen)
-            else if (create)
-              ReviewListRow(label: l.activityReceiptCardFee, value: _draft(fee))
-            else
-              feeRow,
+            if (mixed) _FeeBreakdown(screen) else feeRow,
             const ReviewWrapDivider(),
             ReviewListRow(
-              label: redeem ? context.demo(DemoLabel.giftNet) : l.commonTotal,
+              label: l.commonTotal,
               labelColor: context.colors.text.accent,
               value: _draft(total),
             ),
           ],
         ),
-        if (stage.isRecurringReview) _Hint(context.demo(DemoLabel.paidBefore)),
-        if (stage == Stage.lookup) _Hint(context.demo(DemoLabel.privateLookup)),
         if (mixed) _Hint(context.demo(DemoLabel.feeHint)),
-        _Action(
-          screen,
-          create
-              ? title
-              : redeem
-              ? l.homeReceiveRedeemGiftCard
-              : l.homeSend,
-        ),
+        _Action(screen, l.homeSend),
       ],
     );
   }
@@ -112,7 +101,7 @@ class _Recipients extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = context.colors;
-    Widget recipient(int index, String addressType, int amount) => Row(
+    Widget recipient(int index, String label, int amount) => Row(
       children: [
         Expanded(
           child: Column(
@@ -125,7 +114,7 @@ class _Recipients extends StatelessWidget {
                 ),
               ),
               Text(
-                addressType,
+                label,
                 style: AppTypography.bodyMedium.copyWith(
                   color: colors.text.primary,
                 ),
@@ -141,9 +130,13 @@ class _Recipients extends StatelessWidget {
     );
     return Column(
       children: [
-        recipient(1, context.demo(DemoLabel.ironwood), data['pq'] as int),
+        recipient(1, context.demo(DemoLabel.directWallet), data['pq'] as int),
         const SizedBox(height: AppSpacing.md),
-        recipient(2, context.demo(DemoLabel.older), data['legacy'] as int),
+        recipient(
+          2,
+          context.demo(DemoLabel.privateLookupWallet),
+          data['pirAmount'] as int,
+        ),
       ],
     );
   }
@@ -199,6 +192,12 @@ class _FeeBreakdownState extends State<_FeeBreakdown> {
             context.demo(DemoLabel.shieldedChange),
           ])
             ReviewListRow(label: item, value: feePerOutput),
+          if ((quote['inputLogical'] as int?) case final int inputs
+              when inputs > 0)
+            ReviewListRow(
+              label: context.demo(DemoLabel.fundingInput),
+              value: _draft(inputs * (quote['marginal'] as int)),
+            ),
         ],
       ],
     );

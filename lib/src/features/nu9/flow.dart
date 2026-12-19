@@ -1,42 +1,18 @@
-import 'dart:convert';
 import 'dart:typed_data';
+import 'dart:convert';
 
 import '../../core/profile_pictures.dart' show kDefaultProfilePictureId;
 
-/// The presentation follows these screens in order. Automatic progress belongs
-/// to the wallet. Actor changes and network events belong to the presenter.
+/// Five live `zakurad` PR #3029 regtest scenarios comparing direct zero-PIR
+/// hybrid delivery with opt-in Discovery PIR. Automatic progress belongs to
+/// the wallet; actor switches and network events belong to the presenter.
 enum Stage {
+  // Case 01 — Full-key hybrid direct payment
   request,
   paste,
   pay,
   incoming,
-  newKey,
-  sponsor,
-  batch,
-  available,
-  unlock,
-  short,
-  lookingUp,
-  verified,
-  lookup,
-  paidShort,
-  channel,
-  first,
-  secondReview,
-  second,
-  thirdReview,
-  third,
-  synced,
-  diversify,
-  registerReview,
-  register,
-  payFresh,
-  receivedFresh,
-  giftDraft,
-  gift,
-  open,
-  sweep,
-  claimed,
+  // Case 02 — Direct seed restore & ovk_hybrid sender recovery
   backup,
   wipe,
   offline,
@@ -44,115 +20,54 @@ enum Stage {
   restoring,
   restore,
   history,
-  fork,
-  separate,
-  rejoin,
-  retry,
-  stale,
-  wrongKey,
-  badHint,
-  downgrade,
+  // Case 03 — Refused ECDH-only payment & sweep (+ coinbase exemption)
+  refusedNotice,
+  sweepReview,
+  sweeping,
+  swept,
+  // Case 04 — Mixed 1,120 B transaction interop (direct + opt-in PIR)
   quote,
   sendMixed,
-  receivedMixed;
+  receivedDirect,
+  receivedPir,
+  // Case 05 — High-volume sync comparison
+  burstMine,
+  syncDirect,
+  syncPir,
+  compareResult;
 
-  bool get isQr => this == request || this == short || this == unlock;
-  bool get hasCopy => isQr || this == gift;
+  bool get isQr => this == request;
+  bool get hasCopy => isQr;
   bool get automatic => switch (this) {
-    sponsor ||
-    batch ||
-    available ||
-    lookingUp ||
-    sweep ||
-    restoring ||
-    rejoin => true,
+    restoring || sweeping || syncDirect || syncPir => true,
     _ => false,
   };
 
   bool get presenterAction => switch (this) {
-    request ||
-    short ||
-    unlock ||
-    gift ||
-    backup ||
-    wipe ||
-    offline ||
-    fork ||
-    separate ||
-    retry ||
-    history ||
-    synced => true,
+    request || backup || wipe || offline || history || burstMine => true,
     _ => false,
   };
 
-  bool get isRecurringResult =>
-      this == first || this == second || this == third;
-  bool get isRecurringReview =>
-      this == channel || this == secondReview || this == thirdReview;
-  bool get notice =>
-      this == stale || this == wrongKey || this == badHint || this == downgrade;
+  bool get notice => this == refusedNotice;
 }
 
 enum Account {
   alice('pfp-03'),
   bob('pfp-02'),
-  newWallet('pfp-11'),
-  empty(kDefaultProfilePictureId),
+  carol('pfp-07'),
   morgan('pfp-05'),
   sam('pfp-08'),
-  robin('pfp-07');
+  empty(kDefaultProfilePictureId);
 
   const Account(this.avatar);
   final String avatar;
 
-  // The empty device and the gift recipient have the same visible name.
-  String get labelKey => this == empty ? newWallet.name : name;
+  // The wiped device displays Vizor's default avatar and "New wallet".
+  String get labelKey => this == empty ? 'newWallet' : name;
 }
 
 enum Scenario {
-  full([Stage.request, Stage.paste, Stage.pay, Stage.incoming]),
-  relay([
-    Stage.newKey,
-    Stage.sponsor,
-    Stage.batch,
-    Stage.available,
-    Stage.unlock,
-  ]),
-  contact([
-    Stage.short,
-    Stage.lookingUp,
-    Stage.verified,
-    Stage.lookup,
-    Stage.pay,
-    Stage.paidShort,
-  ]),
-  recurring([
-    Stage.channel,
-    Stage.first,
-    Stage.secondReview,
-    Stage.second,
-    Stage.thirdReview,
-    Stage.third,
-    Stage.synced,
-  ]),
-  diversified([
-    Stage.diversify,
-    Stage.registerReview,
-    Stage.register,
-    Stage.unlock,
-    Stage.lookup,
-    Stage.payFresh,
-    Stage.receivedFresh,
-  ]),
-  gift([
-    Stage.giftDraft,
-    Stage.gift,
-    Stage.open,
-    Stage.sweep,
-    Stage.claimed,
-    Stage.batch,
-    Stage.unlock,
-  ]),
+  direct([Stage.request, Stage.paste, Stage.pay, Stage.incoming]),
   restore([
     Stage.backup,
     Stage.wipe,
@@ -162,32 +77,34 @@ enum Scenario {
     Stage.restore,
     Stage.history,
   ]),
-  reorg([Stage.fork, Stage.separate, Stage.rejoin, Stage.retry]),
-  checks([Stage.stale, Stage.wrongKey, Stage.badHint, Stage.downgrade]),
-  mixed([Stage.quote, Stage.sendMixed, Stage.receivedMixed]);
+  refused([
+    Stage.refusedNotice,
+    Stage.sweepReview,
+    Stage.sweeping,
+    Stage.swept,
+  ]),
+  mixed([
+    Stage.quote,
+    Stage.sendMixed,
+    Stage.receivedDirect,
+    Stage.receivedPir,
+  ]),
+  syncCompare([
+    Stage.burstMine,
+    Stage.syncDirect,
+    Stage.syncPir,
+    Stage.compareResult,
+  ]);
 
   const Scenario(this.steps);
   final List<Stage> steps;
   int get id => index + 1;
 
   Account owner(Stage stage) => switch (this) {
-    full || contact => switch (stage) {
-      Stage.request ||
-      Stage.short ||
-      Stage.incoming ||
-      Stage.paidShort => Account.bob,
+    direct => switch (stage) {
+      Stage.request || Stage.incoming => Account.bob,
       _ => Account.alice,
     },
-    relay => Account.bob,
-    recurring => stage == Stage.synced ? Account.bob : Account.alice,
-    diversified =>
-      stage == Stage.lookup || stage == Stage.payFresh
-          ? Account.bob
-          : Account.alice,
-    gift =>
-      stage == Stage.giftDraft || stage == Stage.gift
-          ? Account.alice
-          : Account.newWallet,
     restore => switch (stage) {
       Stage.wipe ||
       Stage.offline ||
@@ -195,46 +112,42 @@ enum Scenario {
       Stage.restoring => Account.empty,
       _ => Account.morgan,
     },
-    reorg || checks => Account.sam,
-    mixed => stage == Stage.receivedMixed ? Account.robin : Account.alice,
+    refused => Account.sam,
+    mixed => switch (stage) {
+      Stage.receivedDirect => Account.bob,
+      Stage.receivedPir => Account.carol,
+      _ => Account.alice,
+    },
+    syncCompare => stage == Stage.syncPir ? Account.carol : Account.bob,
   };
 }
 
 typedef Evidence = Map<String, dynamic>;
 
-/// All three deliveries in this review have the same encoded length. The
-/// node charges the same number of actions for each, including change.
+/// PR #3029 ZIP 317 fee breakdown for the mixed 3-output `1,120 B` bundle:
+/// 3 Ironwood outputs × (1 + ceil(1120/272) = 6) = 18 logical actions, plus
+/// 1 funding input action = 19 logical actions × 5,000 zat = 95,000 zat.
 int mixedFeePerOutput(Evidence quote) {
   final outputs = quote['outputs'] as int;
-  final actions = quote['logical'] as int;
+  final totalActions = quote['logical'] as int;
+  final inputActions = (quote['inputLogical'] as int?) ?? 0;
+  final ironwoodActions = totalActions - inputActions;
   final rate = quote['marginal'] as int;
   if (outputs != 3 ||
-      actions <= 0 ||
+      ironwoodActions <= 0 ||
+      inputActions < 0 ||
       rate <= 0 ||
-      actions % outputs != 0 ||
-      quote['fee'] != actions * rate) {
-    throw StateError('Inconsistent fee for the two-recipient payment.');
+      ironwoodActions % outputs != 0 ||
+      quote['fee'] != totalActions * rate) {
+    throw StateError('Inconsistent fee for the mixed payment.');
   }
-  return actions ~/ outputs * rate;
+  return ironwoodActions ~/ outputs * rate;
 }
 
-/// The 79-byte receiver has one canonical base64url spelling. Text scanners,
-/// the clipboard, and the sender all use those same UTF-8 bytes.
-String receiveText(Stage stage, Evidence data) {
-  if (stage == Stage.request) return data['uri'] as String;
-  final text = data['short'] as String;
-  final bytes = base64Url.decode(base64Url.normalize(text));
-  if (bytes.length != 79 ||
-      base64Url.encode(bytes).replaceAll('=', '') != text) {
-    throw const FormatException('Invalid short receiver');
-  }
-  return text;
-}
+String receiveText(Stage stage, Evidence data) => data['uri'] as String;
 
 Uint8List? paymentPayload(Stage stage, Evidence data) {
   if (stage.isQr) return utf8.encode(receiveText(stage, data));
-  if (stage == Stage.paste || stage == Stage.lookup) {
-    return utf8.encode(data['pasted'] as String);
-  }
+  if (stage == Stage.paste) return utf8.encode(data['pasted'] as String);
   return null;
 }

@@ -1,15 +1,13 @@
-//! Public payment requests use the same fountain as Keystone. The bytes
-//! registry item contains a CBOR byte string, not a PCZT or a text string.
+//! Public payment requests use the same fountain as Keystone (`ur:bytes`,
+//! CBOR byte string, 140-byte source fragments).
 use anyhow::{Result, anyhow, ensure};
 
-pub fn encode(uri: &str, fragment_length: usize) -> Result<Vec<String>> {
-    ensure!(fragment_length > 0 && !uri.is_empty());
+pub fn encode_bytes(raw: &[u8], fragment_length: usize) -> Result<Vec<String>> {
+    ensure!(fragment_length > 0 && !raw.is_empty());
     let mut cbor = Vec::new();
-    minicbor::Encoder::new(&mut cbor).bytes(uri.as_bytes())?;
+    minicbor::Encoder::new(&mut cbor).bytes(raw)?;
     let mut encoder = ur::Encoder::new(&cbor, fragment_length, "bytes")
         .map_err(|e| anyhow!("request encoder: {e}"))?;
-    // The first pass of the fountain is systematic. Loop it at 5 fps so a
-    // scanner can join anywhere and recover a missed part on the next pass.
     let count = encoder.fragment_count();
     ensure!(count > 1, "expected a multipart payment request");
     (0..count)
@@ -22,7 +20,12 @@ pub fn encode(uri: &str, fragment_length: usize) -> Result<Vec<String>> {
         .collect()
 }
 
-pub fn decode(parts: &[String]) -> Result<Vec<u8>> {
+pub fn encode(uri: &str, fragment_length: usize) -> Result<Vec<String>> {
+    ensure!(!uri.is_empty());
+    encode_bytes(uri.as_bytes(), fragment_length)
+}
+
+pub fn decode_bytes(parts: &[String]) -> Result<Vec<u8>> {
     let mut fountain = ur::Decoder::default();
     for frame in parts {
         let value = frame.to_ascii_lowercase();
@@ -38,8 +41,13 @@ pub fn decode(parts: &[String]) -> Result<Vec<u8>> {
     let mut decoder = minicbor::Decoder::new(&cbor);
     let bytes = decoder.bytes()?;
     ensure!(decoder.position() == cbor.len(), "extra data after request");
-    std::str::from_utf8(bytes)?;
     Ok(bytes.to_vec())
+}
+
+pub fn decode(parts: &[String]) -> Result<Vec<u8>> {
+    let bytes = decode_bytes(parts)?;
+    std::str::from_utf8(&bytes)?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -47,7 +55,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exact_bytes_at_every_join_position() {
+    fn exact_bytes_at_every_join_position_for_uri() {
         let uri = format!(
             "zcash:uregtest1CaseMatters?req-pqek={}aZ9_-",
             "K".repeat(1650)
@@ -62,6 +70,20 @@ mod tests {
         for _ in 0..parts.len() {
             parts.rotate_left(1);
             assert_eq!(decode(&parts).unwrap(), uri.as_bytes());
+        }
+    }
+
+    #[test]
+    fn exact_part_count_for_raw_1228b_hybrid_receiver() {
+        let mut raw = vec![0x01u8];
+        raw.extend_from_slice(&[0x42u8; 43]);
+        raw.extend_from_slice(&[0x5au8; 1_184]);
+        assert_eq!(raw.len(), 1_228);
+        let mut parts = encode_bytes(&raw, 140).unwrap();
+        assert_eq!(parts.len(), 9);
+        for _ in 0..parts.len() {
+            parts.rotate_left(1);
+            assert_eq!(decode_bytes(&parts).unwrap(), raw);
         }
     }
 

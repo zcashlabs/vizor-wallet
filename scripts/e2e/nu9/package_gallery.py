@@ -12,83 +12,42 @@ from pathlib import Path
 from evidence import STAGES, require, stem
 from serve import load_site
 
-NAME = "vizor-ironwood-nu9"
+NAME = "vizor-ironwood-direct-zakura"
 
 # Each sentence describes just the current wallet owner's view.
 CAPTIONS = {
     1: [
-        "Bob can receive money before registering.",
+        "Bob shares a direct payment request.",
         "Alice checks Bob’s address and the fee.",
-        "Alice’s payment is complete.",
-        "Bob finds his first payment privately.",
+        "Alice’s direct payment is confirmed.",
+        "Bob receives the payment directly.",
     ],
     2: [
-        "A sponsor can cover Bob’s registration.",
-        "The sponsor accepts Bob’s request.",
-        "The sponsor sends the registration.",
-        "Vizor finds Bob’s entry privately.",
-        "Bob can now share one still code.",
-    ],
-    3: [
-        "Bob copies his short address.",
-        "Alice looks up the address privately.",
-        "Vizor verifies the address for Alice.",
-        "Alice reviews the payment and total.",
-        "Alice sends the payment.",
-        "Bob receives it privately.",
-    ],
-    4: [
-        "Alice pays Bob using his saved address.",
-        "Alice sees the first payment in Activity.",
-        "Alice reviews the second payment.",
-        "Two payments now appear in Activity.",
-        "Alice reviews the third payment.",
-        "The third payment is complete.",
-        "Bob sees all three incoming payments.",
-    ],
-    5: [
-        "Alice wants a separate receiving address.",
-        "Alice checks the registration fee.",
-        "Vizor registers the new address.",
-        "Alice shares her new address with Bob.",
-        "Bob checks the amount and address.",
-        "Bob spends funds from his first payment.",
-        "Alice receives the payment.",
-    ],
-    6: [
-        "Alice checks the gift card and fee.",
-        "Alice copies the gift card link.",
-        "The new owner checks the gift card.",
-        "Vizor redeems the gift card.",
-        "The wallet receives the gift less the fee.",
-        "A sponsor sends a separate registration.",
-        "The new owner gets a short address.",
-    ],
-    7: [
         "Morgan saves the secret passphrase.",
         "The wallet is removed from this device.",
-        "A payment arrives while Morgan is offline.",
-        "Ten more payments arrive.",
-        "Morgan restores the wallet privately.",
-        "Vizor finds all eleven payments.",
+        "A payment arrives while offline.",
+        "Another payment arrives while offline.",
+        "Morgan restores directly from the network.",
+        "Received and sent payments are back.",
         "Morgan’s balance and activity are back.",
     ],
-    8: [
-        "Sam starts with an empty wallet.",
-        "The pending payment cannot be spent.",
-        "Vizor waits for the network to catch up.",
-        "Only confirmed funds count toward the balance.",
+    3: [
+        "Vizor holds back an unprotected payment.",
+        "Sam reviews moving it to protection.",
+        "Vizor protects the incoming payment.",
+        "Sam’s balance is ready to spend.",
     ],
-    9: [
-        "Old data leaves Sam’s balance unchanged.",
-        "The wrong key stops the payment.",
-        "Damaged data cannot change the balance.",
-        "Vizor stops a request missing its key.",
+    4: [
+        "Alice reviews both recipients and the fee.",
+        "Alice sends one payment to both wallets.",
+        "Bob receives his payment directly.",
+        "Carol finds her payment privately.",
     ],
-    10: [
-        "Alice checks both recipients and the network fee.",
-        "Alice sees both payments on her receipt.",
-        "Robin sees only the amount received.",
+    5: [
+        "Four blocks of payments are ready.",
+        "Bob syncs directly from the network.",
+        "Carol syncs using private lookup.",
+        "Both wallets found every payment.",
     ],
 }
 

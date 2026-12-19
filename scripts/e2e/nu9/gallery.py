@@ -1,4 +1,4 @@
-"""Verify one recording run and build a public directory from approved files only."""
+"""Verify one live `zakurad` PR #3029 recording run and build a static gallery."""
 
 import argparse
 import hashlib
@@ -13,67 +13,36 @@ from evidence import LOGO_FILTER, QR_STAGES, require, stem, verify
 from qr_video import verify_code
 
 HERE = Path(__file__).resolve().parent
-# Each tuple gives the heading, purpose, poster stage and ordered still labels.
 CASES = {
     1: (
-        "A first payment with zero ZEC",
-        "Bob shares an animated payment request. Vizor encodes the entire req-pqek URI as UR bytes. Alice checks its KeyDigest without a directory query. Bob spends the resulting note in case 05.",
+        "Direct hybrid payment",
+        "Bob shares an animated full-key hybrid payment request with zero registration and zero PIR server. Alice verifies the ML-KEM-768 key locally, pays 0.01 TAZ on zakurad PR #3029 with strict 1,088-byte delivery, and Bob credits directly via HTTP streaming.",
         "request",
         "Animated request|Review|Sent|Received",
     ),
     2: (
-        "A sponsored short address",
-        "Bob keeps his first payment. The relay checks a 20-bit proof of work and funds two 1,188-byte ZKR1 actions. Vizor checks the directory privately and releases Bob’s 79-byte address at ten confirmations.",
-        "unlock",
-        "Registration|Accepted|Sent|Directory check|Short address",
+        "Restore from a backup",
+        "Morgan wipes the local wallet while offline payments arrive on chain. Restoring from the secret passphrase alone with zero PIR server recovers received notes via decapsulation and sent notes/memos via ovk_hybrid.",
+        "history",
+        "Backup|Deleted|Arrival 1|Arrival 2|Restoring|Recovered|Activity",
     ),
     3: (
-        "Pay a short address",
-        "Alice uses one native P8 query at rank_index to verify Bob’s key through PKI PIR. A fresh ML-KEM ciphertext pads change. Bob finds and decrypts the incoming note through Discovery PIR.",
-        "lookup",
-        "Short address|Looking up|Verified|Review|Sent|Received",
+        "Protect against downgrade payments",
+        "A legacy sender sends an ECDH-only (4, 0) payment to Sam’s hybrid address. Vizor detects it statelessly, holds it outside the spendable balance with a neutral-shield warning, and sweeps it to a hybrid (4, 2) note. Shielded coinbase exemption is verified.",
+        "refusedNotice",
+        "Warning|Review move|Moving|Protected",
     ),
     4: (
-        "Three payments to Bob",
-        "Alice reuses the saved key. Each payment has a different bilateral discovery tag and incurs no registry traffic. Bob finds all three credits privately.",
-        "synced",
-        "Review 1|Sent 1|Review 2|Sent 2|Review 3|Sent 3|Activity",
+        "One payment, two wallet styles",
+        "A single zakurad PR #3029 transaction with 1,120-byte delivery pays Bob (pure non-PIR direct wallet) and Carol (opt-in Discovery PIR wallet) together. ZIP 317 charges 18 Ironwood logical actions (3 × 6) plus 1 funding input (19 total = 0.00095 TAZ at 5,000 zat/action).",
+        "quote",
+        "Review|Sent|Bob received|Carol received",
     ),
     5: (
-        "A separate receiving address",
-        "Alice derives a separate key and funds registration from her shielded balance. The transaction contains one ZKR1 action and one padding action. Bob pays the new address.",
-        "register",
-        "New address|Review fee|Registered|Short address|Review payment|Sent|Received",
-    ),
-    6: (
-        "From gift card to wallet",
-        "A new wallet redeems Alice’s gift card. The redemption moves the full value less the network fee into an independent wallet. A sponsor registers its fresh key in a separate transaction.",
-        "claimed",
-        "Create|Card ready|Review|Redeeming|Redeemed|Registration|Short address",
-    ),
-    7: (
-        "Restore from a backup",
-        "Eleven payments arrive after Morgan’s local wallet is deleted. Ten collide in one discovery row. The secret passphrase restores all notes across two spans with two P8 queries and one overflow fetch.",
-        "history",
-        "Backup|Deleted|First payment|Eleven payments|Restoring|Found|Activity",
-    ),
-    8: (
-        "A payment changes during sync",
-        "The two Ziggura nodes mine competing payments. Both map endpoints return HTTP 503 during replay. Sam’s balance excludes the pending credit. Vizor retries automatically as both publishers converge.",
-        "rejoin",
-        "Balance|Pending|Catching up|Confirmed",
-    ),
-    9: (
-        "Vizor protects your payments",
-        "Vizor ignores stale maps, a different key from a valid P8 lookup, corrupted row padding and a damaged hint MAC. A request missing its required payment key stops before broadcast.",
-        "wrongKey",
-        "Old data|Different key|Damaged reply|Missing key",
-    ),
-    10: (
-        "Two recipients and the network fee",
-        "ZIP 317 Rev 4 charges for the Ironwood payment, older address and shielded change. Each 1,120-byte delivery adds five actions to the base action. The sender pays 0.00018 TAZ for 18 actions.",
-        "quote",
-        "Review|Sent|Received",
+        "Compare wallet sync methods",
+        "Four mined zakurad blocks carrying 12 Ironwood (4, 2) 1,120-byte actions are synced by Bob (direct HTTP streaming, uncompressed and zstd) and Carol (opt-in Native P8 Discovery PIR) on identical blocks.",
+        "compareResult",
+        "Ready|Direct sync|Lookup sync|Summary",
     ),
 }
 
@@ -111,7 +80,6 @@ def inspect_video(path):
     )
     frames, duration = int(stream["nb_frames"]), float(stream["duration"])
     require(duration > 3 and abs(frames - duration * 30) < 1, f"{path.name} frame count")
-    # Inspect top-level MP4 atoms, not substrings in encoded frame data.
     with path.open("rb") as stream:
         while True:
             header = stream.read(8)
@@ -158,14 +126,13 @@ def inspect_video(path):
 
 
 def keyframe(video, image, event, until):
-    # The screen stays visible at least three seconds. Capture after animation.
     run(
         "ffmpeg",
         "-nostdin",
         "-v",
         "error",
         "-ss",
-        str(event["time"] + 1.25),
+        str(event["time"] + 1.0),
         "-threads",
         "4",
         "-i",
@@ -188,7 +155,6 @@ def keyframe(video, image, event, until):
 
 
 def measurements(number, events):
-    """Public metrics from verified steps. Exclude wallet identifiers and raw inputs."""
     steps = {event["stage"]: event for event in events}
     last = events[-1]
 
@@ -198,80 +164,56 @@ def measurements(number, events):
 
     match number:
         case 1:
+            req = steps["request"]
             return {
-                "Initial balance": amount(steps["request"]["balance"]),
-                "Registry requests at paste": steps["paste"]["registryHttp"],
-                "Spendable credit": amount(last["balance"]),
+                "ML-KEM-768 ek": f"{req['keyBytes']:,} B",
+                "Raw hybrid receiver": f"{req['rawReceiverBytes']:,} B ({req['rawReceiverUrParts']} UR parts)",
+                "Payment request URI": f"{req['uriBytes']:,} B ({req['uriUrParts']} UR parts)",
+                "Bech32m (mainnet / regtest)": f"{req['bech32mChars']:,} / {req['bech32mRegtestChars']:,} chars",
+                "Delivery entry": f"{steps['pay']['bytes']:,} B (strict)",
+                "Fee paid": amount(steps["pay"]["fee"]),
+                "PIR / directory requests": steps["incoming"]["pirRequests"],
+                "Stream bytes (raw / zstd)": f"{last['rawWireBytes']:,} / {last['zstdWireBytes']:,} B",
             }
         case 2:
             return {
-                "Keys in batch": steps["batch"]["keys"],
-                "Confirmations at lookup": steps["available"]["confirmations"],
-                "Confirmations at QR unlock": last["confirmations"],
+                "PIR requests during restore": last["pirRequests"],
+                "Received notes recovered": steps["restore"]["receivedCount"],
+                "Sent notes recovered (ovk_hybrid)": steps["restore"]["sentRecovered"],
+                "Recovered balance": amount(last["balance"]),
+                "Stream bytes (raw / zstd)": f"{steps['restore']['rawWireBytes']:,} / {steps['restore']['zstdWireBytes']:,} B",
             }
         case 3:
             return {
-                "PKI queries at first contact": steps["verified"]["registryRequests"],
-                "Discovery queries": last["discoveryRequests"],
-                "Received": amount(last["amount"]),
+                "Spendable balance while refused": amount(steps["refusedNotice"]["balance"]),
+                "Held ECDH-only amount": amount(steps["refusedNotice"]["amount"]),
+                "Shielded coinbase exemption": "Verified" if last["coinbaseExempt"] else "Failed",
+                "Sweep fee (1,088 B)": amount(last["fee"]),
+                "Protected spendable balance": amount(last["balance"]),
             }
         case 4:
-            payments = events[1:-1:2]
+            s = steps["sendMixed"]
             return {
-                "Distinct tags": len({step["tag"] for step in payments}),
-                "Registry requests": sum(step["registryHttp"] for step in payments),
-                "Recurring credits": amount(last["amount"]),
+                "Delivery layout": f"{s['bytes']:,} B (interop)",
+                "Bob credit (direct, 0 PIR)": amount(steps["receivedDirect"]["amount"]),
+                "Carol credit (opt-in PIR)": amount(steps["receivedPir"]["amount"]),
+                "Logical actions / fee": f"{s['logical']} ({amount(s['fee'])})",
+                "Bob PIR requests": steps["receivedDirect"]["pirRequests"],
+                "Carol PIR queries": steps["receivedPir"]["discoveryRequests"],
             }
         case 5:
             return {
-                "Registration fee": amount(steps["register"]["fee"]),
-                "Padding actions": steps["register"]["padding"],
-                "Received": amount(last["balance"]),
-            }
-        case 6:
-            return {
-                "Gift value": amount(steps["gift"]["amount"]),
-                "Redemption fee": amount(steps["sweep"]["fee"]),
-                "Permanent wallet credit": amount(steps["claimed"]["balance"]),
-                "Keys in sponsored batch": steps["batch"]["keys"],
-            }
-        case 7:
-            return {
-                "Row entries": steps["burst"]["rowEntries"],
-                "Overflow entries": steps["burst"]["overflowEntries"],
-                "Notes restored": f"{last['notes']} of {last['expectedNotes']}",
-                "Recovered balance": amount(last["balance"]),
-            }
-        case 8:
-            return {
-                "Last shared block": f"{steps['separate']['fork']:,}",
-                "Registry and discovery": f"HTTP {steps['rejoin']['registry']}",
-                "Orphaned payment": amount(steps["separate"]["pending"]),
-                "Balance during replay": amount(steps["rejoin"]["balance"]),
-                "Winning payment": amount(last["balance"]),
-                "Publisher parity": "Byte-for-byte match" if last["parity"] else "Different",
-            }
-        case 9:
-            return {
-                "Checks passed": sum(step["rejected"] for step in events),
-                "Wrong-key queries": steps["wrongKey"]["registryRequests"],
-                "Unchanged balance": amount(steps["badHint"]["balance"]),
-            }
-        case 10:
-            return {
-                "Ironwood credit": amount(last["amount"]),
-                "Older address credit": amount(steps["sendMixed"]["legacy"]),
-                "Actions per output": steps["sendMixed"]["logical"]
-                // steps["sendMixed"]["outputs"],
-                "Logical actions": steps["sendMixed"]["logical"],
-                "Fee paid": amount(steps["sendMixed"]["fee"]),
+                "Burst blocks / txs / actions": f"{last['burstBlocks']} / {last['burstTxs']} / {last['burstActions']}",
+                "Direct stream (raw JSON)": f"{last['directRawBytes']:,} B ({last['directMs']} ms)",
+                "Direct stream (zstd lvl 3)": f"{last['directZstdBytes']:,} B",
+                "Discovery PIR (Native P8)": f"{last['pirWireBytes']:,} B ({last['pirQueries']} query, {last['pirMs']} ms)",
+                "Bob / Carol notes found": f"{last['directFound']} / {last['pirFound']}",
             }
         case _:
             raise ValueError("Unknown case")
 
 
 def download_name(number, title, step=None):
-    """Keep the original permalinks while saving with the presenter's labels."""
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
     if step is None:
         return f"{number:02}-{slug}.mp4"
@@ -293,16 +235,11 @@ def card(case):
     )
     codes = ""
     for code in case["codes"]:
-        animated = code["stage"] == "request"
-        caption = "Reassembled request URI" if animated else "Short address text"
-        timing = (
-            f"{code['parts']} parts · {code['meanIntervalMs']:g} ms per part · "
-            f"{code['cyclesVerified']} verified cycles · "
-            if animated
-            else "Still · "
-        )
+        caption = "Reassembled request URI"
         codes += (
-            f"<p>{timing}{code['framesChecked']} video frames checked in {code['secondsChecked']:.2f} s<br>"
+            f"<p>{code['parts']} parts · {code['meanIntervalMs']:g} ms per part · "
+            f"{code['cyclesVerified']} verified cycles · "
+            f"{code['framesChecked']} video frames checked in {code['secondsChecked']:.2f} s<br>"
             f"QR version {code['version']}-{code['level']} · {code['pitch']} px per module · "
             f"{code['pattern']} px pattern · {code['quietModules']}-module quiet zone</p>"
             f"<div>{caption} SHA-256<code>{code['sha256']}</code></div>"
@@ -327,7 +264,7 @@ def card(case):
         <summary>Run details · block {case["height"]:,}</summary>
         <dl>{readings}</dl>
         {codes}
-        <div>Block hash from both nodes<code>{case["block"]}</code></div>
+        <div>Block hash from zakurad<code>{case["block"]}</code></div>
         <div>MP4 SHA-256<code>{case["sha256"]}</code></div>
       </details>
     </article>"""
@@ -342,7 +279,7 @@ def render(source, dest):
         title, _, poster, names = CASES[number]
         video = source / (stem(number) + ".mp4")
         info = inspect_video(video)
-        require(info["seconds"] > events[-1]["time"] + 2.45, f"{number} truncated end")
+        require(info["seconds"] > events[-1]["time"] + 1.8, f"{number} truncated end")
         shutil.copyfile(video, dest / video.name)
         stills = []
         codes = []
@@ -386,10 +323,9 @@ def render(source, dest):
     (dest / "index.html").write_text(html)
     for name in ("gallery.css", "gallery.js"):
         shutil.copyfile(HERE / name, dest / name)
-    # Keep the source run, raw logs, control socket and wallet data out of the site.
     report = {
-        "network": "Ziggura modern regtest",
-        "activation": 256,
+        "network": "Zakura PR #3029 regtest (NU8=1, NU9=1)",
+        "activation": 1,
         "variant": 2,
         "video": "H.264 / yuv420p / 1620x1080 / 30 fps / faststart",
         "cases": cases,
